@@ -25,6 +25,10 @@ namespace Buraqueira_Tools
         private string _internalSelectedKey = "";
         private string _internalExpectedType = "";
 
+        // InstanceGuid gravado junto com a cor: se diferir do atual ao entrar no documento, é uma cópia (colar/duplicar)
+        private Guid _colorOwnerGuid = Guid.Empty;
+        private bool _checkColorCollision = false;
+
         public PillReceiver_Component()
             : base(
                 "Pill Receiver",
@@ -85,15 +89,23 @@ namespace Buraqueira_Tools
             }
 
             string cleanKey = PillHub.CleanUpKey(keyToUse);
-            if (!string.IsNullOrEmpty(CurrentCleanKey) && !string.Equals(CurrentCleanKey, cleanKey, StringComparison.OrdinalIgnoreCase))
+            bool keyChanged = !string.IsNullOrEmpty(CurrentCleanKey) && !string.Equals(CurrentCleanKey, cleanKey, StringComparison.OrdinalIgnoreCase);
+            if (keyChanged)
             {
                 PillHub.UnsubscribeReceiver(CurrentCleanKey, InstanceGuid);
             }
             CurrentCleanKey = cleanKey;
-            EnsureColorIndex(OnPingDocument());
 
             // Inscreve este receptor no barramento central para receber eventos em tempo real
             PillHub.SubscribeReceiver(cleanKey, InstanceGuid);
+
+            var doc = OnPingDocument();
+            if (keyChanged || _checkColorCollision)
+            {
+                _checkColorCollision = false;
+                ResolveColorCollision(doc);
+            }
+            EnsureColorIndex(doc);
 
             string inputExpectedType = "";
             bool hasTypeWire = DA.GetData(1, ref inputExpectedType);
@@ -558,6 +570,7 @@ namespace Buraqueira_Tools
                 {
                     RecordUndoEvent("Mudar Cor do Jump");
                     AssignedColorIndex = cIdx;
+                    _checkColorCollision = false;
                     Attributes.ExpireLayout();
                     Grasshopper.Instances.ActiveCanvas?.Refresh();
                 };
@@ -673,6 +686,7 @@ namespace Buraqueira_Tools
             writer.SetString("InternalSelectedKey", _internalSelectedKey ?? "");
             writer.SetString("InternalExpectedType", _internalExpectedType ?? "");
             writer.SetInt32("AssignedColorIndex", AssignedColorIndex);
+            writer.SetGuid("ColorOwnerGuid", InstanceGuid);
             return base.Write(writer);
         }
 
@@ -682,6 +696,13 @@ namespace Buraqueira_Tools
             if (!string.IsNullOrEmpty(_internalSelectedKey))
             {
                 PillHub.SubscribeReceiver(PillHub.CleanUpKey(_internalSelectedKey), InstanceGuid);
+            }
+
+            // Colar/duplicar gera um InstanceGuid novo e herda a cor do original: verifica colisão no próximo cálculo,
+            // quando o canal (que pode vir por cabo) já é conhecido. Ao abrir o arquivo o Guid é o mesmo e a cor é mantida.
+            if (AssignedColorIndex >= 0 && _colorOwnerGuid != Guid.Empty && _colorOwnerGuid != InstanceGuid)
+            {
+                _checkColorCollision = true;
             }
             EnsureColorIndex(document);
         }
@@ -704,6 +725,10 @@ namespace Buraqueira_Tools
             {
                 AssignedColorIndex = reader.GetInt32("AssignedColorIndex");
             }
+            if (reader.ItemExists("ColorOwnerGuid"))
+            {
+                _colorOwnerGuid = reader.GetGuid("ColorOwnerGuid");
+            }
             return base.Read(reader);
         }
 
@@ -717,30 +742,44 @@ namespace Buraqueira_Tools
         }
 
         /// <summary>
-        /// Garante que o receptor possua um AssignedColorIndex válido e exclusivo para o canal CurrentCleanKey.
-        /// Se o índice estiver desatribuído (-1) ou em colisão com outro receptor do mesmo canal (ex: após copiar e colar),
-        /// calcula o menor índice inteiro livre (0, 1, 2, ...), garantindo correspondência 100% determinística.
+        /// Garante que o receptor possua um AssignedColorIndex válido para o canal CurrentCleanKey.
+        /// Um índice já atribuído (escolhido no menu "Cor do Jump" ou lido do arquivo) é preservado.
+        /// Se estiver desatribuído (-1), usa o menor índice inteiro livre (0, 1, 2, ...) entre os receptores do canal.
+        /// Sem canal definido, exibe a cor 0 sem fixá-la, para resolver o índice quando o canal for conhecido.
         /// </summary>
         public int EnsureColorIndex(GH_Document doc)
         {
             if (AssignedColorIndex >= 0) return AssignedColorIndex;
+            if (string.IsNullOrWhiteSpace(CurrentCleanKey)) return 0;
 
-            string cleanKey = CurrentCleanKey;
-            if (string.IsNullOrWhiteSpace(cleanKey))
+            var used = GetColorIndicesInUse(doc);
+            int idx = 0;
+            while (used.Contains(idx)) idx++;
+
+            AssignedColorIndex = idx;
+            return idx;
+        }
+
+        /// <summary>
+        /// Libera o índice atual se outro receptor do mesmo canal já o usa (ex: após copiar e colar ou trocar de canal),
+        /// para que EnsureColorIndex atribua o menor índice livre.
+        /// </summary>
+        private void ResolveColorCollision(GH_Document doc)
+        {
+            if (AssignedColorIndex >= 0 && GetColorIndicesInUse(doc).Contains(AssignedColorIndex))
             {
-                AssignedColorIndex = 0;
-                return 0;
+                AssignedColorIndex = -1;
             }
+        }
 
-            int idx = PillHub.GetReceiverIndex(cleanKey, InstanceGuid);
-            if (idx >= 0)
+        private HashSet<int> GetColorIndicesInUse(GH_Document doc)
+        {
+            var used = new HashSet<int>();
+            foreach (var rx in PillHub.GetActiveReceivers(CurrentCleanKey, doc))
             {
-                AssignedColorIndex = idx;
-                return idx;
+                if (!ReferenceEquals(rx, this) && rx.AssignedColorIndex >= 0) used.Add(rx.AssignedColorIndex);
             }
-
-            AssignedColorIndex = 0;
-            return 0;
+            return used;
         }
     }
 }

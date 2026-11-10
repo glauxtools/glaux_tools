@@ -23,6 +23,29 @@ namespace Buraqueira_Tools
         private const float PILL_HEIGHT_JUMP = 38f;
         private const float MIN_WIDTH = 132f;
 
+        // Fontes e formatos reutilizados em toda repintura do canvas (evita alocações GDI a cada frame)
+        private static readonly Font s_badgeFont = new Font("Segoe UI", 7.2f, FontStyle.Bold);
+        private static readonly Font s_labelFont = new Font("Segoe UI", 7.5f, FontStyle.Bold);
+        private static readonly Font s_dimFont = new Font("Segoe UI", 6.2f, FontStyle.Regular);
+        private static readonly Font s_jumpFont = new Font("Segoe UI", 6.5f, FontStyle.Regular);
+        private static readonly Font s_jumpFontBold = new Font("Segoe UI", 6.5f, FontStyle.Bold);
+
+        private static readonly StringFormat s_badgeFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap,
+            Trimming = StringTrimming.None
+        };
+
+        private static readonly StringFormat s_labelFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Near,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+
         private readonly List<RectangleF> _jumpDotRects = new List<RectangleF>();
         private readonly List<Guid> _jumpTargetGuids = new List<Guid>();
         private int _hoveredDotIndex = -1;
@@ -262,31 +285,20 @@ namespace Buraqueira_Tools
                 }
 
                 // Badge da Categoria com largura dinâmica [ACU], [GEO], [CACHE], [U] (sem quebrar linhas)
-                float badgeW = 32f;
-                using (var badgeFont = new Font("Segoe UI", 7.2f, FontStyle.Bold))
+                SizeF measured = graphics.MeasureString(category, s_badgeFont);
+                float badgeW = Math.Max(26f, (float)Math.Ceiling(measured.Width) + 8f);
+                if (badgeW > pillHeaderRect.Width * 0.45f) badgeW = pillHeaderRect.Width * 0.45f;
+
+                RectangleF badgeRect = new RectangleF(pillHeaderRect.X + 4, pillHeaderRect.Y + 2.5f, badgeW, 14f);
+                using (var badgePath = CreateRoundedRectangle(badgeRect, 3f))
+                using (var badgeBrush = new SolidBrush(catColor))
                 {
-                    SizeF measured = graphics.MeasureString(category, badgeFont);
-                    badgeW = Math.Max(26f, (float)Math.Ceiling(measured.Width) + 8f);
-                    if (badgeW > pillHeaderRect.Width * 0.45f) badgeW = pillHeaderRect.Width * 0.45f;
+                    graphics.FillPath(badgeBrush, badgePath);
+                }
 
-                    RectangleF badgeRect = new RectangleF(pillHeaderRect.X + 4, pillHeaderRect.Y + 2.5f, badgeW, 14f);
-                    using (var badgePath = CreateRoundedRectangle(badgeRect, 3f))
-                    using (var badgeBrush = new SolidBrush(catColor))
-                    {
-                        graphics.FillPath(badgeBrush, badgePath);
-                    }
-
-                    using (var badgeTextBrush = new SolidBrush(Color.White))
-                    {
-                        var sfBadge = new StringFormat
-                        {
-                            Alignment = StringAlignment.Center,
-                            LineAlignment = StringAlignment.Center,
-                            FormatFlags = StringFormatFlags.NoWrap,
-                            Trimming = StringTrimming.None
-                        };
-                        graphics.DrawString(category, badgeFont, badgeTextBrush, badgeRect, sfBadge);
-                    }
+                using (var badgeTextBrush = new SolidBrush(Color.White))
+                {
+                    graphics.DrawString(category, s_badgeFont, badgeTextBrush, badgeRect, s_badgeFormat);
                 }
 
                 // LED Luminoso de Status (Círculo Verde / Âmbar / Vermelho)
@@ -328,17 +340,9 @@ namespace Buraqueira_Tools
                         displayLabel += $" [{unit}]";
                     }
 
-                    using (var labelFont = new Font("Segoe UI", 7.5f, FontStyle.Bold))
                     using (var labelBrush = new SolidBrush(Color.FromArgb(235, 240, 245)))
                     {
-                        var sfLabel = new StringFormat
-                        {
-                            Alignment = StringAlignment.Near,
-                            LineAlignment = StringAlignment.Center,
-                            Trimming = StringTrimming.EllipsisCharacter,
-                            FormatFlags = StringFormatFlags.NoWrap
-                        };
-                        graphics.DrawString(displayLabel, labelFont, labelBrush, labelRect, sfLabel);
+                        graphics.DrawString(displayLabel, s_labelFont, labelBrush, labelRect, s_labelFormat);
                     }
                 }
 
@@ -369,11 +373,10 @@ namespace Buraqueira_Tools
                         {
                             // Indicador discreto de 0 receptores conectados
                             using (var dimPen = new Pen(Color.FromArgb(85, 96, 110), 1.0f) { DashStyle = DashStyle.Dot })
-                            using (var dimFont = new Font("Segoe UI", 6.2f, FontStyle.Regular))
                             using (var dimBrush = new SolidBrush(Color.FromArgb(110, 122, 138)))
                             {
                                 graphics.DrawEllipse(dimPen, startDotX - 3.5f, dotY - 3.5f, 7f, 7f);
-                                graphics.DrawString("0 rx", dimFont, dimBrush, startDotX + 7f, dotY - 5.5f);
+                                graphics.DrawString("0 rx", s_dimFont, dimBrush, startDotX + 7f, dotY - 5.5f);
                             }
                         }
                         else
@@ -382,7 +385,8 @@ namespace Buraqueira_Tools
                             {
                                 float dotX = startDotX + i * 13f;
                                 var rxObj = activeReceivers[i];
-                                Color dotColor = PillHub.GetReceiverColor(rxObj.AssignedColorIndex);
+                                int rxColorIndex = rxObj.EnsureColorIndex(doc);
+                                Color dotColor = PillHub.GetReceiverColor(rxColorIndex);
 
                                 RectangleF dotRect = new RectangleF(dotX - 4f, dotY - 4f, 8f, 8f);
                                 _jumpDotRects.Add(dotRect);
@@ -401,13 +405,12 @@ namespace Buraqueira_Tools
 
                                 if (isHovered)
                                 {
-                                    using (var tipFont = new Font("Segoe UI", 6.5f, FontStyle.Bold))
                                     using (var tipBrush = new SolidBrush(Color.White))
                                     {
                                         float tipX = startDotX + activeReceivers.Count * 13f + 4f;
                                         if (tipX < pillHeaderRect.Right - 35f)
                                         {
-                                            graphics.DrawString($"➔ Rx #{rxObj.AssignedColorIndex + 1}", tipFont, tipBrush, tipX, dotY - 5.5f);
+                                            graphics.DrawString($"➔ Rx #{rxColorIndex + 1}", s_jumpFontBold, tipBrush, tipX, dotY - 5.5f);
                                         }
                                     }
                                 }
@@ -417,8 +420,7 @@ namespace Buraqueira_Tools
                     else if (comp is PillReceiver_Component rxComp)
                     {
                         Guid txGuid = PillHub.GetTransmitterGuid(rxComp.CurrentCleanKey, doc);
-                        int myIndex = rxComp.AssignedColorIndex >= 0 ? rxComp.AssignedColorIndex : rxComp.EnsureColorIndex(doc);
-                        Color myColor = PillHub.GetReceiverColor(myIndex);
+                        Color myColor = PillHub.GetReceiverColor(rxComp.EnsureColorIndex(doc));
                         float dotY = pillHeaderRect.Y + 27f;
                         float dotX = pillHeaderRect.X + 8f;
 
@@ -449,10 +451,9 @@ namespace Buraqueira_Tools
                         }
 
                         // Rótulo de salto para o transmissor / fonte
-                        using (var jumpFont = new Font("Segoe UI", 6.5f, isHovered ? FontStyle.Bold : FontStyle.Regular))
                         using (var jumpBrush = new SolidBrush(isHovered ? Color.White : Color.FromArgb(148, 163, 184)))
                         {
-                            graphics.DrawString(jumpLabel, jumpFont, jumpBrush, dotX + 7f, dotY - 5.5f);
+                            graphics.DrawString(jumpLabel, isHovered ? s_jumpFontBold : s_jumpFont, jumpBrush, dotX + 7f, dotY - 5.5f);
                         }
                     }
                 }

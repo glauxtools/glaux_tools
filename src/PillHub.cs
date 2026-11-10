@@ -1069,8 +1069,8 @@ namespace Buraqueira_Tools
         };
 
         /// <summary>
-        /// Obtém a cor determinística atribuída a um receptor com base na sua ordem de conexão.
-        /// O primeiro receptor conectado é Vermelho (0), o segundo é Azul (1), o terceiro é Amarelo (2), etc.
+        /// Obtém a cor da paleta de Jump para o índice do receptor (PillReceiver_Component.AssignedColorIndex).
+        /// Índice 0 é Vermelho, 1 é Azul, 2 é Amarelo, etc.
         /// </summary>
         public static Color GetReceiverColor(int index)
         {
@@ -1080,7 +1080,7 @@ namespace Buraqueira_Tools
 
         /// <summary>
         /// Inscreve um componente receptor a um canal para receber notificações de expiração de solução e navegação (Jump).
-        /// Retorna o índice de ordem de conexão (0, 1, 2...) que define a cor da bolinha de Jump.
+        /// Retorna a posição do receptor na lista de inscrição do canal (0, 1, 2...).
         /// </summary>
         public static int SubscribeReceiver(string cleanKey, Guid receiverGuid)
         {
@@ -1133,7 +1133,7 @@ namespace Buraqueira_Tools
         }
 
         /// <summary>
-        /// Obtém o índice numérico (0, 1, 2...) de um receptor na chave, determinando sua cor.
+        /// Obtém a posição (0, 1, 2...) de um receptor na lista de inscrição da chave.
         /// </summary>
         public static int GetReceiverIndex(string cleanKey, Guid receiverGuid)
         {
@@ -1189,12 +1189,12 @@ namespace Buraqueira_Tools
                 List<Guid> snapshot;
                 lock (list) { snapshot = new List<Guid>(list); }
 
-                for (int i = 0; i < snapshot.Count; i++)
+                // Somente leitura: a cor de cada receptor é dele (AssignedColorIndex), escolhida pelo usuário
+                // ou resolvida por PillReceiver_Component.EnsureColorIndex, nunca pela ordem de inscrição.
+                foreach (var guid in snapshot)
                 {
-                    var rx = doc.FindObject(snapshot[i], false) as PillReceiver_Component;
-                    if (rx != null)
+                    if (doc.FindObject(guid, false) is PillReceiver_Component rx)
                     {
-                        rx.AssignedColorIndex = i;
                         result.Add(rx);
                     }
                 }
