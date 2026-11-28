@@ -44,6 +44,7 @@ namespace Buraqueira_Tools
             {
                 Grasshopper.Instances.ComponentServer.AddCategoryIcon("Glaux Tools", GlauxToolsIcons.PluginTabIcon);
                 Grasshopper.Instances.ComponentServer.AddCategorySymbolName("Glaux Tools", 'G');
+                Core.CanvasStudio.GlauxStudioMenu.Install();
             }
             catch { }
             return GH_LoadingInstruction.Proceed;
