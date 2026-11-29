@@ -1130,7 +1130,8 @@ namespace Buraqueira_Tools
 
         protected override void Layout()
         {
-            base.Layout();
+            Pivot = GH_Convert.ToPoint(Pivot);
+            RectangleF inner = GH_ComponentAttributes.LayoutComponentBox(Owner);
 
             var comp = Owner as DataTableVisualizer_Component;
             int desiredW = (comp != null) ? comp.VisualWidth : 520;
@@ -1144,60 +1145,33 @@ namespace Buraqueira_Tools
             int footerH = 24;
             int tableTotalH = cardHeaderH + colHeaderH + rowsH + footerH;
 
-            float oldRight = Bounds.Right;
-            RectangleF b = Bounds;
-            b.Width = Math.Max(b.Width, desiredW + 24);
-            b.Height += tableTotalH + 16;
-            Bounds = b;
+            float panelW = desiredW + 8f;
+            float panelH = Math.Max(inner.Height, tableTotalH + 8f);
+            m_innerBounds = new RectangleF(
+                (float)Math.Floor(Pivot.X - panelW * 0.5f),
+                (float)Math.Floor(Pivot.Y - panelH * 0.5f),
+                (float)Math.Ceiling(panelW),
+                (float)Math.Ceiling(panelH));
 
-            // Alinhar outputs na borda direita expandida
-            float deltaX = Bounds.Right - oldRight;
-            if (Math.Abs(deltaX) > 0.5f && Owner.Params?.Output != null)
-            {
-                foreach (var p in Owner.Params.Output)
-                {
-                    if (p.Attributes != null)
-                    {
-                        var pb = p.Attributes.Bounds;
-                        pb.X += deltaX;
-                        p.Attributes.Bounds = pb;
-                        var piv = p.Attributes.Pivot;
-                        piv.X += deltaX;
-                        p.Attributes.Pivot = piv;
-                    }
-                }
-            }
+            GH_ComponentAttributes.LayoutInputParams(Owner, m_innerBounds);
+            GH_ComponentAttributes.LayoutOutputParams(Owner, m_innerBounds);
+            Bounds = GH_ComponentAttributes.LayoutBounds(Owner, m_innerBounds);
         }
 
         protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
         {
-            if (channel == GH_CanvasChannel.Objects)
-            {
-                var savedPivot = Pivot;
-                Pivot = new PointF(Bounds.X + Bounds.Width / 2f, savedPivot.Y);
-                base.Render(canvas, graphics, channel);
-                Pivot = savedPivot;
-            }
-            else
-            {
-                base.Render(canvas, graphics, channel);
-            }
+            base.Render(canvas, graphics, channel);
 
             if (channel == GH_CanvasChannel.Objects)
             {
                 var comp = Owner as DataTableVisualizer_Component;
                 if (comp == null) return;
 
-                int rowH = comp.RowHeight;
-                int visCount = Math.Max(1, Math.Min(30, comp.EndIndex - comp.StartIndex + 1));
-                int cardHeaderH = 26;
-                int colHeaderH = 22;
-                int rowsH = visCount * rowH;
-                int footerH = 24;
-                int tableTotalH = cardHeaderH + colHeaderH + rowsH + footerH;
-
-                RectangleF b = Bounds;
-                m_tableRect = new RectangleF(b.X + 12, b.Bottom - tableTotalH - 8, b.Width - 24, tableTotalH);
+                m_tableRect = new RectangleF(
+                    m_innerBounds.X + 4f,
+                    m_innerBounds.Y + 4f,
+                    m_innerBounds.Width - 8f,
+                    m_innerBounds.Height - 8f);
 
                 // Renderiza a tabela completa
                 comp.RenderTableGraphics(graphics, m_tableRect, false);

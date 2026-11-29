@@ -1484,103 +1484,36 @@ namespace Buraqueira_Tools
 
         protected override void Layout()
         {
-            // 1. Calcula o layout natural dos parâmetros e ícone do componente
-            base.Layout();
+            Pivot = GH_Convert.ToPoint(Pivot);
+            RectangleF inner = GH_ComponentAttributes.LayoutComponentBox(Owner);
 
-            // 2. Determina a posição Y mais baixa entre todos os parâmetros de entrada e saída
-            float maxParamBottom = Bounds.Y + 40f;
-            if (Owner.Params != null)
-            {
-                if (Owner.Params.Input != null)
-                {
-                    foreach (var p in Owner.Params.Input)
-                    {
-                        if (p.Attributes != null && p.Attributes.Bounds.Bottom > maxParamBottom)
-                            maxParamBottom = p.Attributes.Bounds.Bottom;
-                    }
-                }
-                if (Owner.Params.Output != null)
-                {
-                    foreach (var p in Owner.Params.Output)
-                    {
-                        if (p.Attributes != null && p.Attributes.Bounds.Bottom > maxParamBottom)
-                            maxParamBottom = p.Attributes.Bounds.Bottom;
-                    }
-                }
-            }
+            float panelW = CARD_WIDTH + 8f;
+            float panelH = Math.Max(inner.Height, CARD_HEIGHT + 8f);
+            m_innerBounds = new RectangleF(
+                (float)Math.Floor(Pivot.X - panelW * 0.5f),
+                (float)Math.Floor(Pivot.Y - panelH * 0.5f),
+                (float)Math.Ceiling(panelW),
+                (float)Math.Ceiling(panelH));
 
-            // 3. Define a largura e altura totais para que o card fique estritamente abaixo dos parâmetros
-            float oldRight = Bounds.Right;
-            float totalWidth = Math.Max(Bounds.Width, CARD_WIDTH + 24f);
-            float cardTop = maxParamBottom + 12f;
-            float totalHeight = (cardTop - Bounds.Y) + CARD_HEIGHT + 14f;
-
-            Bounds = new RectangleF(Bounds.X, Bounds.Y, totalWidth, totalHeight);
-
-            // 4. Realinha os parâmetros de saída na borda direita da cápsula expandida
-            float deltaX = Bounds.Right - oldRight;
-            if (Math.Abs(deltaX) > 0.5f && Owner.Params != null && Owner.Params.Output != null)
-            {
-                foreach (var p in Owner.Params.Output)
-                {
-                    if (p.Attributes != null)
-                    {
-                        var pb = p.Attributes.Bounds;
-                        pb.X += deltaX;
-                        p.Attributes.Bounds = pb;
-                        var piv = p.Attributes.Pivot;
-                        piv.X += deltaX;
-                        p.Attributes.Pivot = piv;
-                    }
-                }
-            }
+            GH_ComponentAttributes.LayoutInputParams(Owner, m_innerBounds);
+            GH_ComponentAttributes.LayoutOutputParams(Owner, m_innerBounds);
+            Bounds = GH_ComponentAttributes.LayoutBounds(Owner, m_innerBounds);
         }
 
         protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
         {
-            // Centraliza o ícone do componente no Pivot real dos Bounds expandidos
-            if (channel == GH_CanvasChannel.Objects)
-            {
-                var _savedPivot = Pivot;
-                Pivot = new PointF(Bounds.X + Bounds.Width / 2f, _savedPivot.Y);
-                base.Render(canvas, graphics, channel);
-                Pivot = _savedPivot;
-            }
-            else
-            {
-                base.Render(canvas, graphics, channel);
-            }
+            base.Render(canvas, graphics, channel);
 
             if (channel == GH_CanvasChannel.Objects)
             {
                 var comp = Owner as PillViewportCapture_Component;
                 if (comp == null) return;
 
-
-                // 1. Localiza a base dos parâmetros para posicionar o card com respiro
-                float maxParamBottom = Bounds.Y + 40f;
-                if (Owner.Params != null)
-                {
-                    if (Owner.Params.Input != null)
-                    {
-                        foreach (var p in Owner.Params.Input)
-                        {
-                            if (p.Attributes != null && p.Attributes.Bounds.Bottom > maxParamBottom)
-                                maxParamBottom = p.Attributes.Bounds.Bottom;
-                        }
-                    }
-                    if (Owner.Params.Output != null)
-                    {
-                        foreach (var p in Owner.Params.Output)
-                        {
-                            if (p.Attributes != null && p.Attributes.Bounds.Bottom > maxParamBottom)
-                                maxParamBottom = p.Attributes.Bounds.Bottom;
-                        }
-                    }
-                }
-
-                float cardY = maxParamBottom + 10f;
-                RectangleF cardRect = new RectangleF(Bounds.X + 12, cardY, Bounds.Width - 24, CARD_HEIGHT);
+                RectangleF cardRect = new RectangleF(
+                    m_innerBounds.X + 4f,
+                    m_innerBounds.Y + 4f,
+                    m_innerBounds.Width - 8f,
+                    m_innerBounds.Height - 8f);
                 RectangleF headerRect = new RectangleF(cardRect.X, cardRect.Y, cardRect.Width, 28);
                 RectangleF footerRect = new RectangleF(cardRect.X, cardRect.Bottom - 24, cardRect.Width, 24);
 

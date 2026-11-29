@@ -1898,53 +1898,36 @@ namespace Buraqueira_Tools
 
         protected override void Layout()
         {
-            base.Layout();
-            float oldRight = Bounds.Right;
-            RectangleF b = Bounds;
-            b.Width = Math.Max(b.Width, GRAPH_WIDTH + 24);
-            b.Height += GRAPH_HEIGHT + 18;
-            Bounds = b;
+            Pivot = GH_Convert.ToPoint(Pivot);
+            RectangleF inner = GH_ComponentAttributes.LayoutComponentBox(Owner);
 
-            // Alinha os parâmetros de saída na borda direita expandida
-            float deltaX = Bounds.Right - oldRight;
-            if (Math.Abs(deltaX) > 0.5f && Owner.Params?.Output != null)
-            {
-                foreach (var p in Owner.Params.Output)
-                {
-                    if (p.Attributes != null)
-                    {
-                        var pb = p.Attributes.Bounds;
-                        pb.X += deltaX;
-                        p.Attributes.Bounds = pb;
-                        var piv = p.Attributes.Pivot;
-                        piv.X += deltaX;
-                        p.Attributes.Pivot = piv;
-                    }
-                }
-            }
+            float panelW = GRAPH_WIDTH + 8f;
+            float panelH = Math.Max(inner.Height, GRAPH_HEIGHT + 8f);
+            m_innerBounds = new RectangleF(
+                (float)Math.Floor(Pivot.X - panelW * 0.5f),
+                (float)Math.Floor(Pivot.Y - panelH * 0.5f),
+                (float)Math.Ceiling(panelW),
+                (float)Math.Ceiling(panelH));
+
+            GH_ComponentAttributes.LayoutInputParams(Owner, m_innerBounds);
+            GH_ComponentAttributes.LayoutOutputParams(Owner, m_innerBounds);
+            Bounds = GH_ComponentAttributes.LayoutBounds(Owner, m_innerBounds);
         }
 
         protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
         {
-            if (channel == GH_CanvasChannel.Objects)
-            {
-                var _savedPivot = Pivot;
-                Pivot = new PointF(Bounds.X + Bounds.Width / 2f, _savedPivot.Y);
-                base.Render(canvas, graphics, channel);
-                Pivot = _savedPivot;
-            }
-            else
-            {
-                base.Render(canvas, graphics, channel);
-            }
+            base.Render(canvas, graphics, channel);
 
             if (channel == GH_CanvasChannel.Objects)
             {
                 var comp = Owner as PillIsometricSurfaceGraph_Component;
                 if (comp == null) return;
 
-                RectangleF b = Bounds;
-                RectangleF graphRect = new RectangleF(b.X + 10, b.Bottom - GRAPH_HEIGHT - 6, b.Width - 20, GRAPH_HEIGHT);
+                RectangleF graphRect = new RectangleF(
+                    m_innerBounds.X + 4f,
+                    m_innerBounds.Y + 4f,
+                    m_innerBounds.Width - 8f,
+                    m_innerBounds.Height - 8f);
                 RectangleF headerRect = new RectangleF(graphRect.X, graphRect.Y, graphRect.Width, 24);
                 RectangleF footerRect = new RectangleF(graphRect.X, graphRect.Bottom - 20, graphRect.Width, 20);
 

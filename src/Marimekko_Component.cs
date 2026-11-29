@@ -615,44 +615,42 @@ namespace Buraqueira_Tools
 
         protected override void Layout()
         {
-            base.Layout();
             var comp = Comp;
-            if (comp == null || !comp.ShowCanvasChart) return;
-            float oldRight = Bounds.Right;
-            RectangleF b = Bounds;
-            b.Width = Math.Max(b.Width, GRAPH_WIDTH + 24);
-            b.Height += GRAPH_HEIGHT + 18;
-            Bounds = b;
-
-            float dx = Bounds.Right - oldRight;
-            if (Math.Abs(dx) > 0.5f && Owner.Params?.Output != null)
+            if (comp == null || !comp.ShowCanvasChart)
             {
-                foreach (var p in Owner.Params.Output)
-                {
-                    if (p.Attributes == null) continue;
-                    var pb = p.Attributes.Bounds; pb.X += dx; p.Attributes.Bounds = pb;
-                    var piv = p.Attributes.Pivot; piv.X += dx; p.Attributes.Pivot = piv;
-                }
+                base.Layout();
+                return;
             }
+
+            Pivot = GH_Convert.ToPoint(Pivot);
+            RectangleF inner = GH_ComponentAttributes.LayoutComponentBox(Owner);
+
+            float panelW = GRAPH_WIDTH + 8f;
+            float panelH = Math.Max(inner.Height, GRAPH_HEIGHT + 8f);
+            m_innerBounds = new RectangleF(
+                (float)Math.Floor(Pivot.X - panelW * 0.5f),
+                (float)Math.Floor(Pivot.Y - panelH * 0.5f),
+                (float)Math.Ceiling(panelW),
+                (float)Math.Ceiling(panelH));
+
+            GH_ComponentAttributes.LayoutInputParams(Owner, m_innerBounds);
+            GH_ComponentAttributes.LayoutOutputParams(Owner, m_innerBounds);
+            Bounds = GH_ComponentAttributes.LayoutBounds(Owner, m_innerBounds);
         }
 
         protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
         {
             var comp = Comp;
             bool draw = comp != null && comp.ShowCanvasChart;
-            if (channel == GH_CanvasChannel.Objects && draw)
-            {
-                var saved = Pivot;
-                Pivot = new PointF(Bounds.X + Bounds.Width / 2f, saved.Y);
-                base.Render(canvas, graphics, channel);
-                Pivot = saved;
-            }
-            else base.Render(canvas, graphics, channel);
+            base.Render(canvas, graphics, channel);
 
             if (channel != GH_CanvasChannel.Objects || !draw) return;
 
-            RectangleF b = Bounds;
-            var panel = new RectangleF(b.X + 12, b.Bottom - GRAPH_HEIGHT - 10, b.Width - 24, GRAPH_HEIGHT);
+            var panel = new RectangleF(
+                m_innerBounds.X + 4f,
+                m_innerBounds.Y + 4f,
+                m_innerBounds.Width - 8f,
+                m_innerBounds.Height - 8f);
             var header = new RectangleF(panel.X, panel.Y, panel.Width, 24);
             _chartRect = new RectangleF(panel.X + 6, header.Bottom + 4, panel.Width - 12, panel.Height - header.Height - 10);
 
