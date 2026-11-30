@@ -447,6 +447,9 @@ namespace Buraqueira_Tools
         private static Bitmap _pillViewGenerator;
         public static Bitmap PillViewGenerator => _pillViewGenerator ?? (_pillViewGenerator = DrawPillViewGenerator());
 
+        private static Bitmap _pillViewLayer;
+        public static Bitmap PillViewLayer => _pillViewLayer ?? (_pillViewLayer = DrawPillViewLayer());
+
         private static Bitmap _duplicateInspector;
         public static Bitmap DuplicateInspector => _duplicateInspector ?? (_duplicateInspector = DrawDuplicateInspector());
 
@@ -6581,6 +6584,52 @@ namespace Buraqueira_Tools
                     Color.FromArgb(90, 240, 150),
                     Color.FromArgb(35, 200, 100),
                     Color.FromArgb(20, 150, 70));
+            }
+            return bmp;
+        }
+
+        private static Bitmap DrawPillViewLayer()
+        {
+            var bmp = new Bitmap(24, 24, PixelFormat.Format32bppArgb);
+            using (var g = InitGfx(bmp))
+            {
+                g.Clear(Color.Transparent);
+
+                // Camada inferior (oculta / cinza)
+                var botLayer = new[] { new PointF(12f, 14.5f), new PointF(21f, 18f), new PointF(12f, 21.5f), new PointF(3f, 18f) };
+                using (var brBot = new SolidBrush(Color.FromArgb(145, 148, 163, 184)))
+                using (var penBot = new Pen(Color.FromArgb(71, 85, 105), 1.0f))
+                {
+                    g.FillPolygon(brBot, botLayer);
+                    g.DrawPolygon(penBot, botLayer);
+                }
+
+                // Camada ativa (ciano / esmeralda vibrante)
+                var topLayer = new[] { new PointF(12f, 8.5f), new PointF(21f, 12f), new PointF(12f, 15.5f), new PointF(3f, 12f) };
+                using (var brTop = new SolidBrush(Color.FromArgb(230, 14, 165, 233)))
+                using (var penTop = new Pen(Color.FromArgb(15, 23, 42), 1.1f))
+                {
+                    g.FillPolygon(brTop, topLayer);
+                    g.DrawPolygon(penTop, topLayer);
+                }
+
+                // Olho de visibilidade no topo
+                using (var eyePath = new GraphicsPath())
+                {
+                    eyePath.AddBezier(5.5f, 5.5f, 9f, 1.8f, 15f, 1.8f, 18.5f, 5.5f);
+                    eyePath.AddBezier(18.5f, 5.5f, 15f, 9.2f, 9f, 9.2f, 5.5f, 5.5f);
+                    eyePath.CloseFigure();
+                    using (var brEye = new SolidBrush(Color.White))
+                    using (var penEye = new Pen(Color.FromArgb(16, 185, 129), 1.4f))
+                    {
+                        g.FillPath(brEye, eyePath);
+                        g.DrawPath(penEye, eyePath);
+                    }
+                }
+                using (var brPupil = new SolidBrush(Color.FromArgb(15, 23, 42)))
+                {
+                    g.FillEllipse(brPupil, 10.2f, 3.7f, 3.6f, 3.6f);
+                }
             }
             return bmp;
         }
