@@ -49,6 +49,7 @@ namespace Buraqueira_Tools
 
         // Metadados Atuais
         public string CurrentViewName { get; private set; } = "Perspective";
+        public string CurrentProjectionName { get; private set; } = "Perspectiva";
         public string CurrentDisplayModeName { get; private set; } = "Keep";
         public int CurrentWidth { get; private set; } = 1920;
         public int CurrentHeight { get; private set; } = 1080;
@@ -67,6 +68,7 @@ namespace Buraqueira_Tools
         public int AnnotationFontSize = 36;
         public Color AnnotationTitleColor = Color.White;
         public string AnnotationUnit = "";
+        public string AnnotationSource = "";
         public string LegendReportText = "";
         public List<Color> LegendColorStops = null;
 
@@ -99,7 +101,7 @@ namespace Buraqueira_Tools
             pManager.AddIntegerParameter("Height", "H", "Altura da imagem em pixels (ex.: 1080, 1440, 2160). 0 adota a altura da janela do viewport.", GH_ParamAccess.item, 1080);
             pManager.AddTextParameter("FileName", "Name", "Nome do arquivo da imagem a salvar (ex.: 'Fachada_Principal' ou 'Estudo_01.png').", GH_ParamAccess.item, "Viewport_3D");
             pManager.AddTextParameter("Directory", "Dir", "Pasta de destino no disco. Se omitido, adota 'PillVault/Captures' junto ao arquivo .gh atual.", GH_ParamAccess.item);
-            pManager.AddGenericParameter("Display Mode", "Mode", "Modo de exibição do Rhino a ser renderizado na captura:\n- 'Keep' / 'Active' (mantém o atual)\n- 'Rendered' (Renderizado)\n- 'Shaded' (Sombreado)\n- 'Ghosted' (Fantasma)\n- 'Raytraced' (Traçado de Raios)\n- 'Technical' (Técnico)\n- 'Artistic' (Artístico)\n- 'Pen' (Caneta)\n- 'Wireframe' (Aramado)", GH_ParamAccess.item);
+            pManager.AddGenericParameter("Display Mode", "Mode", "Modo de exibição do Rhino a ser renderizado na captura:\n- 'Keep' / 'Active' (mantém o atual)\n- 'Rendered' (Renderizado)\n- 'Shaded' (Sombreado)\n- 'Ghosted' (Fantasma)\n- 'Arctic' (Ártico)\n- 'Raytraced' (Traçado de Raios)\n- 'Technical' (Técnico)\n- 'Artistic' (Artístico)\n- 'Pen' (Caneta)\n- 'Monochrome' (Monocromático)\n- 'Wireframe' (Aramado)", GH_ParamAccess.item);
             pManager.AddBooleanParameter("Transparent", "Trans", "Fundo transparente (True = PNG com canal alfa transparente).", GH_ParamAccess.item, false);
             pManager.AddBooleanParameter("Draw Grid", "Grid", "Desenhar a grade e eixos do plano de construção do viewport.", GH_ParamAccess.item, false);
             pManager.AddBooleanParameter("Save to Disk", "Save", "Gatilho para salvar a imagem no disco (True = salva arquivo). Conecte um Botão ou Toggle.", GH_ParamAccess.item, true);
@@ -108,9 +110,10 @@ namespace Buraqueira_Tools
             pManager.AddTextParameter("Title", "Ttl", "Título editorial a sobrepor sobre a imagem capturada (ex.: 'Vista Principal — Fachada Norte'). Desenhado com sombra protetora no canto superior esquerdo.", GH_ParamAccess.item);
             pManager.AddTextParameter("Font Name", "Font", "Família tipográfica do título (ex.: 'Segoe UI', 'Arial', 'Helvetica'). Padrão: 'Segoe UI'.", GH_ParamAccess.item);
             pManager.AddIntegerParameter("Font Size", "Sz", "Tamanho da fonte do título em pixels. Padrão: 36.", GH_ParamAccess.item, 36);
-            pManager.AddColourParameter("Title Color", "TCol", "Cor do texto do título. Padrão: Branco.", GH_ParamAccess.item, Color.White);
+            pManager.AddColourParameter("Title Color", "TCol", "Cor do texto do título. Padrão: Automático (Escuro no layout editorial branco / Branco sobre imagem).", GH_ParamAccess.item, Color.White);
             pManager.AddGenericParameter("Legend", "Leg", "Legenda de heatmap a sobrepor sobre a imagem. Aceita:\n• Saída 'Heatmap Report' (Rep) do Spatial Grid & Viewport Heatmap — parseia min/max/unidade/gradiente automaticamente.\n• Lista de cores (Palette Stops) — usa como barra de gradiente sem escala numérica.\nExibe barra de gradiente vertical colorida com ticks de escala no canto inferior esquerdo da imagem.", GH_ParamAccess.item);
             pManager.AddTextParameter("Unit", "U", "Unidade de medida a exibir junto ao título, na barra de escala e no rodapé (ex.: 'dB', 's', 'm', '°C'). Se omitido, extrai automaticamente do Heatmap Report conectado em 'Legend'.", GH_ParamAccess.item);
+            pManager.AddTextParameter("Source", "Src", "Fonte / crédito exibido no rodapé da prancha editorial (ex.: 'Glaux Acoustics', 'Estudo de Teatro'). Se omitido, usa a fonte do Heatmap Report ou 'Glaux Tools'. Use '-' para ocultar.", GH_ParamAccess.item);
 
             pManager[0].Optional = true;
             pManager[1].Optional = true;
@@ -127,6 +130,7 @@ namespace Buraqueira_Tools
             pManager[12].Optional = true;
             pManager[13].Optional = true;
             pManager[14].Optional = true;
+            pManager[15].Optional = true;
         }
 
 
@@ -195,12 +199,20 @@ namespace Buraqueira_Tools
             string inUnit = "";
             DA.GetData(14, ref inUnit);
 
+            string inSource = "";
+            if (Params.Input.Count > 15)
+                DA.GetData(15, ref inSource);
+
             // Atualiza estado de anotações
             AnnotationTitle = inTitle?.Trim() ?? "";
             AnnotationFontName = inFontName;
             AnnotationFontSize = inFontSize;
             AnnotationTitleColor = inTitleColor;
             AnnotationUnit = inUnit?.Trim() ?? "";
+            if (Params.Input.Count > 15 && Params.Input[15].SourceCount > 0)
+                AnnotationSource = inSource?.Trim() ?? "";
+            else if (!string.IsNullOrWhiteSpace(inSource))
+                AnnotationSource = inSource.Trim();
 
             // Resolve Legend: aceita HeatmapReport (texto) ou lista de cores
             if (inLegendObj != null)
@@ -237,9 +249,17 @@ namespace Buraqueira_Tools
             string modeStr = PresetDisplayMode;
             if (inModeObj != null)
             {
-                if (inModeObj is string s && !string.IsNullOrWhiteSpace(s))
-                    modeStr = s.Trim();
-                else if (inModeObj is int idx)
+                if (inModeObj is IGH_Goo goo)
+                {
+                    if (goo.CastTo(out int idxFromGoo))
+                        inModeObj = idxFromGoo;
+                    else if (goo.CastTo(out string strFromGoo) && !string.IsNullOrWhiteSpace(strFromGoo))
+                        inModeObj = strFromGoo;
+                    else
+                        inModeObj = goo.ToString();
+                }
+
+                if (inModeObj is int idx)
                 {
                     switch (idx)
                     {
@@ -251,12 +271,14 @@ namespace Buraqueira_Tools
                         case 6: modeStr = "Technical"; break;
                         case 7: modeStr = "Artistic"; break;
                         case 8: modeStr = "Pen"; break;
+                        case 9: modeStr = "Arctic"; break;
+                        case 10: modeStr = "Monochrome"; break;
                         default: modeStr = "Keep"; break;
                     }
                 }
-                else if (inModeObj is IGH_Goo goo)
+                else if (inModeObj is string s && !string.IsNullOrWhiteSpace(s))
                 {
-                    modeStr = goo.ToString();
+                    modeStr = s.Trim();
                 }
             }
 
@@ -272,6 +294,7 @@ namespace Buraqueira_Tools
                     {
                         int namedIdx = doc.NamedViews.FindByName(viewName);
                         if (namedIdx >= 0)
+                        {
                             view = doc.Views.ActiveView;
                             if (view == null)
                             {
@@ -282,6 +305,7 @@ namespace Buraqueira_Tools
                                 doc.NamedViews.Restore(namedIdx, view.ActiveViewport);
                                 view.Redraw();
                             }
+                        }
                     }
                 }
                 if (view == null)
@@ -316,6 +340,7 @@ namespace Buraqueira_Tools
             CurrentWidth = targetW;
             CurrentHeight = targetH;
             CurrentViewName = view.MainViewport != null ? (view.MainViewport.Name ?? "Viewport") : "Viewport";
+            CurrentProjectionName = (view.ActiveViewport != null && view.ActiveViewport.IsPerspectiveProjection) ? "Perspectiva" : "Paralela";
 
             // 5. Configuração do Modo de Exibição
             DisplayModeDescription originalMode = view.ActiveViewport?.DisplayMode;
@@ -326,10 +351,11 @@ namespace Buraqueira_Tools
                 !modeStr.Equals("KeepCurrent", StringComparison.OrdinalIgnoreCase) &&
                 !modeStr.Equals("Active", StringComparison.OrdinalIgnoreCase))
             {
-                var modes = DisplayModeDescription.GetDisplayModes();
-                requestedMode = modes?.FirstOrDefault(m =>
-                    m.EnglishName.Equals(modeStr, StringComparison.OrdinalIgnoreCase) ||
-                    m.LocalName.Equals(modeStr, StringComparison.OrdinalIgnoreCase));
+                requestedMode = ResolveDisplayMode(modeStr);
+                if (requestedMode == null)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Modo de exibição '{modeStr}' não encontrado no Rhino. Mantendo modo atual.");
+                }
             }
 
             CurrentDisplayModeName = requestedMode != null ? requestedMode.EnglishName : (originalMode != null ? originalMode.EnglishName : "Active");
@@ -339,9 +365,11 @@ namespace Buraqueira_Tools
             Bitmap fullBmp = null;
             try
             {
-                if (requestedMode != null && originalMode != null && requestedMode.Id != originalMode.Id && view.ActiveViewport != null)
+                if (requestedMode != null && view.ActiveViewport != null && (originalMode == null || requestedMode.Id != originalMode.Id))
                 {
                     view.ActiveViewport.DisplayMode = requestedMode;
+                    view.Redraw();
+                    RhinoApp.Wait();
                     swapped = true;
                 }
 
@@ -367,13 +395,14 @@ namespace Buraqueira_Tools
                 if (swapped && originalMode != null && view.ActiveViewport != null)
                 {
                     view.ActiveViewport.DisplayMode = originalMode;
+                    view.Redraw();
                 }
             }
 
             // 7. Atualização do Bitmap e do Thumbnail do Canvas
             if (fullBmp != null)
             {
-                UpdateCapturedImage(fullBmp);
+                UpdateCapturedImage(fullBmp, inTransparent);
             }
 
             // 8. Gravação em Disco (quando Save == true)
@@ -462,7 +491,7 @@ namespace Buraqueira_Tools
         // ==========================================
         // ATUALIZAÇÃO E CACHE DE IMAGEM
         // ==========================================
-        private void UpdateCapturedImage(Bitmap fullBmp)
+        private void UpdateCapturedImage(Bitmap fullBmp, bool transparent = false)
         {
             var oldThumb = CanvasThumbnailBmp;
             var oldCaptured = CapturedBitmap;
@@ -471,7 +500,7 @@ namespace Buraqueira_Tools
 
             if (fullBmp != null)
             {
-                if (UseEditorialLayout && !TransparentBackground)
+                if (UseEditorialLayout && !transparent)
                 {
                     try
                     {
@@ -634,11 +663,42 @@ namespace Buraqueira_Tools
             AddModePreset(modeMenu, "Rendered (Renderizado)", "Rendered");
             AddModePreset(modeMenu, "Shaded (Sombreado)", "Shaded");
             AddModePreset(modeMenu, "Ghosted (Semitransparente)", "Ghosted");
+            AddModePreset(modeMenu, "Arctic (Ártico)", "Arctic");
+            AddModePreset(modeMenu, "Monochrome (Monocromático)", "Monochrome");
             AddModePreset(modeMenu, "Raytraced (Traçado de Raios)", "Raytraced");
             AddModePreset(modeMenu, "Technical (Técnico)", "Technical");
             AddModePreset(modeMenu, "Artistic (Artístico)", "Artistic");
             AddModePreset(modeMenu, "Pen (Caneta)", "Pen");
             AddModePreset(modeMenu, "Wireframe (Aramado)", "Wireframe");
+
+            Menu_AppendItem(menu, "🏷️ Fonte / Crédito do Rodapé...", (s, e) =>
+            {
+                using (var dlg = new Form())
+                {
+                    dlg.Text = "Fonte / Crédito do Rodapé";
+                    dlg.Width = 380;
+                    dlg.Height = 140;
+                    dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                    dlg.StartPosition = FormStartPosition.CenterScreen;
+                    dlg.MaximizeBox = false;
+                    dlg.MinimizeBox = false;
+
+                    var lbl = new Label { Left = 14, Top = 12, Width = 340, Text = "Texto da fonte no rodapé (use '-' para ocultar, vazio = padrão):" };
+                    var tb = new TextBox { Left = 14, Top = 34, Width = 336, Text = AnnotationSource ?? "" };
+                    var btnOk = new Button { Text = "OK", Left = 190, Width = 75, Top = 68, DialogResult = DialogResult.OK };
+                    var btnCancel = new Button { Text = "Cancelar", Left = 275, Width = 75, Top = 68, DialogResult = DialogResult.Cancel };
+                    dlg.Controls.AddRange(new Control[] { lbl, tb, btnOk, btnCancel });
+                    dlg.AcceptButton = btnOk;
+                    dlg.CancelButton = btnCancel;
+
+                    if (dlg.ShowDialog() == DialogResult.OK)
+                    {
+                        RecordUndoEvent("Edit Capture Source");
+                        AnnotationSource = tb.Text?.Trim() ?? "";
+                        ExpireSolution(true);
+                    }
+                }
+            });
 
             Menu_AppendSeparator(menu);
 
@@ -700,6 +760,7 @@ namespace Buraqueira_Tools
             writer.SetString("AnnotationFontName", AnnotationFontName ?? "Segoe UI");
             writer.SetInt32("AnnotationFontSize", AnnotationFontSize);
             writer.SetInt32("AnnotationTitleColorARGB", AnnotationTitleColor.ToArgb());
+            writer.SetString("AnnotationSource", AnnotationSource ?? "");
             return base.Write(writer);
         }
 
@@ -716,6 +777,7 @@ namespace Buraqueira_Tools
             if (reader.ItemExists("AnnotationFontName")) AnnotationFontName = reader.GetString("AnnotationFontName");
             if (reader.ItemExists("AnnotationFontSize")) AnnotationFontSize = reader.GetInt32("AnnotationFontSize");
             if (reader.ItemExists("AnnotationTitleColorARGB")) AnnotationTitleColor = Color.FromArgb(reader.GetInt32("AnnotationTitleColorARGB"));
+            if (reader.ItemExists("AnnotationSource")) AnnotationSource = reader.GetString("AnnotationSource");
             return base.Read(reader);
         }
 
@@ -723,6 +785,63 @@ namespace Buraqueira_Tools
         // ==========================================
         // UTILITÁRIOS E AUXILIARES
         // ==========================================
+        private static DisplayModeDescription ResolveDisplayMode(string modeStr)
+        {
+            if (string.IsNullOrWhiteSpace(modeStr)) return null;
+            var modes = DisplayModeDescription.GetDisplayModes();
+            if (modes == null || modes.Length == 0) return null;
+
+            string key = modeStr.Trim();
+            string lower = key.ToLowerInvariant();
+
+            // 1. Correspondência exata (inglês ou localizado)
+            var exact = modes.FirstOrDefault(m =>
+                string.Equals(m.EnglishName, key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.LocalName, key, StringComparison.OrdinalIgnoreCase));
+            if (exact != null) return exact;
+
+            // 2. Apelidos comuns e erros de digitação frequentes (PT/EN)
+            string canonical = null;
+            if (lower == "artic" || lower == "artico" || lower == "ártico") canonical = "Arctic";
+            else if (lower == "render" || lower == "renderizado") canonical = "Rendered";
+            else if (lower == "shade" || lower == "sombreado") canonical = "Shaded";
+            else if (lower == "ghost" || lower == "fantasma" || lower == "semitransparente") canonical = "Ghosted";
+            else if (lower == "wire" || lower == "aramado") canonical = "Wireframe";
+            else if (lower == "tech" || lower == "tecnico" || lower == "técnico") canonical = "Technical";
+            else if (lower == "artist" || lower == "artistico" || lower == "artístico") canonical = "Artistic";
+            else if (lower == "caneta") canonical = "Pen";
+            else if (lower == "mono" || lower == "monocromatico" || lower == "monocromático") canonical = "Monochrome";
+            else if (lower == "raytrace" || lower == "cycles" || lower == "tracado de raios" || lower == "traçado de raios") canonical = "Raytraced";
+            else if (lower == "xray" || lower == "x-ray" || lower == "raio-x") canonical = "X-Ray";
+
+            if (canonical != null)
+            {
+                var aliased = modes.FirstOrDefault(m =>
+                    string.Equals(m.EnglishName, canonical, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(m.LocalName, canonical, StringComparison.OrdinalIgnoreCase));
+                if (aliased != null) return aliased;
+            }
+
+            // 3. Correspondência por prefixo ou substring (suporta modos customizados do usuário)
+            var starts = modes.FirstOrDefault(m =>
+                (m.EnglishName != null && m.EnglishName.StartsWith(key, StringComparison.OrdinalIgnoreCase)) ||
+                (m.LocalName != null && m.LocalName.StartsWith(key, StringComparison.OrdinalIgnoreCase)));
+            if (starts != null) return starts;
+
+            return modes.FirstOrDefault(m =>
+                (m.EnglishName != null && m.EnglishName.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                (m.LocalName != null && m.LocalName.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0));
+        }
+
+        private static FontFamily ResolveFontFamily(string fontName)
+        {
+            if (!string.IsNullOrWhiteSpace(fontName))
+            {
+                try { return new FontFamily(fontName.Trim()); }
+                catch { }
+            }
+            return GetUIFontFamily();
+        }
         public static FontFamily GetUIFontFamily()
         {
             try
@@ -992,7 +1111,7 @@ namespace Buraqueira_Tools
                 float plotWidth = plotRight - plotLeft;
                 float plotHeight = plotBottom - plotTop;
 
-                FontFamily fam = GetUIFontFamily();
+                FontFamily fam = ResolveFontFamily(AnnotationFontName);
 
                 bool hasLegend = TryParseHeatmapReport(LegendReportText, out var legendData);
                 if (!hasLegend && LegendColorStops != null && LegendColorStops.Count >= 2)
@@ -1019,7 +1138,9 @@ namespace Buraqueira_Tools
                 titleFontSize = Math.Max(11f, Math.Min(48f, titleFontSize));
                 float subFontSize = Math.Max(8f, 9.5f * scale);
 
-                Color titleColor = (AnnotationTitleColor == Color.White || AnnotationTitleColor.IsEmpty)
+                bool isDefaultWhite = AnnotationTitleColor.IsEmpty ||
+                    (AnnotationTitleColor.R >= 250 && AnnotationTitleColor.G >= 250 && AnnotationTitleColor.B >= 250);
+                Color titleColor = isDefaultWhite
                     ? Color.FromArgb(15, 23, 42)
                     : AnnotationTitleColor;
 
@@ -1044,7 +1165,7 @@ namespace Buraqueira_Tools
                     }
                     else
                     {
-                        subDesc = $"Viewport: {CurrentViewName} · Modo: {CurrentDisplayModeName} · Resolução {vpBmp.Width}×{vpBmp.Height} px · Perspectiva";
+                        subDesc = $"Viewport: {CurrentViewName} · Modo: {CurrentDisplayModeName} · Resolução {vpBmp.Width}×{vpBmp.Height} px · {CurrentProjectionName}";
                     }
 
                     g.DrawString(subDesc, subFont, subBrush, plotLeft, headerY + titleFontSize * 1.45f + 4f);
@@ -1187,14 +1308,22 @@ namespace Buraqueira_Tools
                     }
                     else
                     {
-                        footText = $"Viewport: {CurrentViewName}  |  Modo: {CurrentDisplayModeName}  |  Câmera: Perspectiva";
+                        footText = $"Viewport: {CurrentViewName}  |  Modo: {CurrentDisplayModeName}  |  Câmera: {CurrentProjectionName}";
                     }
 
                     g.DrawString(footText, footFont, footTextBrush, footerRect.Left + 14f * scale, footerRect.Top + 14f * scale);
 
                     var sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
-                    string ds = (hasLegend && !string.IsNullOrWhiteSpace(legendData.DataSource)) ? legendData.DataSource : "Pachyderm Simulation";
-                    string stamp = $"{ds} · {DateTime.Now:yyyy-MM-dd HH:mm}";
+                    string ds;
+                    if (!string.IsNullOrWhiteSpace(AnnotationSource))
+                        ds = AnnotationSource.Trim() == "-" ? "" : AnnotationSource.Trim();
+                    else if (hasLegend && !string.IsNullOrWhiteSpace(legendData.DataSource))
+                        ds = legendData.DataSource;
+                    else
+                        ds = "Glaux Tools";
+                    string stamp = string.IsNullOrWhiteSpace(ds)
+                        ? $"{DateTime.Now:yyyy-MM-dd HH:mm}"
+                        : $"{ds} · {DateTime.Now:yyyy-MM-dd HH:mm}";
                     g.DrawString(stamp, waterFont, waterBrush, footerRect.Right - 14f * scale, footerRect.Top + footerRect.Height * 0.5f, sfRight);
                 }
             }
