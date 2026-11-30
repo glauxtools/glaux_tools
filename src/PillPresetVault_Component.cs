@@ -518,14 +518,7 @@ namespace Buraqueira_Tools
                     }
                     else if (obj is IGH_Component comp && !string.IsNullOrEmpty(v.SerializedXml))
                     {
-                        try
-                        {
-                            var chunk = new GH_LooseChunk("ComponentState");
-                            chunk.Deserialize_Xml(v.SerializedXml);
-                            comp.Read(chunk);
-                            comp.ExpireSolution(false);
-                        }
-                        catch { }
+                        ApplyComponentStateSafely(comp, v.SerializedXml);
                     }
                 }
 
@@ -550,6 +543,129 @@ namespace Buraqueira_Tools
             else
             {
                 doApply();
+            }
+        }
+
+        /// <summary>
+        /// Restaura o estado serializado de um IGH_Component (ex.: Estúdio de Teatro 3D) SEM desconectar
+        /// seus fios de entrada/saída, sem recriar seus parâmetros e sem deslocar sua posição no canvas.
+        /// Funciona inclusive para variantes já gravadas em arquivos .gh antigos.
+        /// </summary>
+        private static void ApplyComponentStateSafely(IGH_Component comp, string serializedXml)
+        {
+            if (comp == null || string.IsNullOrEmpty(serializedXml)) return;
+
+            // 1. Snapshot de segurança de todas as conexões vivas (entradas + saídas) e posição no canvas
+            PointF? savedPivot = comp.Attributes != null ? (PointF?)comp.Attributes.Pivot : null;
+            int inCount = comp.Params?.Input?.Count ?? 0;
+            int outCount = comp.Params?.Output?.Count ?? 0;
+
+            var savedInputSources = new List<IGH_Param>[inCount];
+            for (int i = 0; i < inCount; i++)
+            {
+                var inp = comp.Params.Input[i];
+                savedInputSources[i] = inp != null ? new List<IGH_Param>(inp.Sources) : new List<IGH_Param>();
+            }
+
+            var savedOutputRecipients = new List<IGH_Param>[outCount];
+            for (int j = 0; j < outCount; j++)
+            {
+                var outp = comp.Params.Output[j];
+                savedOutputRecipients[j] = outp != null ? new List<IGH_Param>(outp.Recipients) : new List<IGH_Param>();
+            }
+
+            try
+            {
+                var chunk = new GH_LooseChunk("ComponentState");
+                chunk.Deserialize_Xml(serializedXml);
+
+                // 2. Preserva PersistentData apenas de entradas DESCONECTADAS (nunca toca em fios ou saídas!)
+                var unconnectedPersistent = new Dictionary<int, GH_LooseChunk>();
+                if (comp.Params?.Input != null)
+                {
+                    var paramChunk = chunk.FindChunk("ParameterData");
+                    if (paramChunk != null)
+                    {
+                        for (int i = 0; i < comp.Params.Input.Count; i++)
+                        {
+                            var inp = comp.Params.Input[i];
+                            if (inp == null || inp.SourceCount > 0) continue;
+                            var inSub = paramChunk.FindChunk("InputParam", i);
+                            var persSub = inSub?.FindChunk("PersistentData") as GH_Chunk;
+                            if (persSub != null)
+                            {
+                                var copy = new GH_LooseChunk("PersistentData");
+                                copy.CopyValuesFromChunk(persSub);
+                                unconnectedPersistent[i] = copy;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Remove ParameterData, Attributes e metadados estruturais para que comp.Read(chunk)
+                //    restaure APENAS o estado interno do componente (ex.: GlauxStudioStateJson) sem tocar em Params!
+                PillVaultChunkSanitizer.SanitizeForLiveRestore(chunk);
+
+                comp.Read(chunk);
+
+                // 4. Aplica PersistentData somente em entradas desconectadas que suportam leitura de dados persistentes
+                foreach (var kv in unconnectedPersistent)
+                {
+                    int idx = kv.Key;
+                    if (idx < 0 || idx >= comp.Params.Input.Count) continue;
+                    var inp = comp.Params.Input[idx];
+                    if (inp == null || inp.SourceCount > 0) continue;
+                    try
+                    {
+                        var mi = inp.GetType().GetProperty("PersistentData");
+                        var persObj = mi?.GetValue(inp);
+                        if (persObj is GH_IO.GH_ISerializable ser)
+                        {
+                            ser.Read(kv.Value);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                // 5. Rede de segurança: garante que NENHUMA conexão de entrada/saída nem a posição no canvas foram perdidas
+                if (savedPivot.HasValue && comp.Attributes != null && comp.Attributes.Pivot != savedPivot.Value)
+                {
+                    comp.Attributes.Pivot = savedPivot.Value;
+                    comp.Attributes.ExpireLayout();
+                }
+
+                if (comp.Params?.Input != null)
+                {
+                    for (int i = 0; i < Math.Min(inCount, comp.Params.Input.Count); i++)
+                    {
+                        var inp = comp.Params.Input[i];
+                        if (inp == null) continue;
+                        foreach (var src in savedInputSources[i])
+                        {
+                            if (src != null && !inp.Sources.Contains(src))
+                                inp.AddSource(src);
+                        }
+                    }
+                }
+
+                if (comp.Params?.Output != null)
+                {
+                    for (int j = 0; j < Math.Min(outCount, comp.Params.Output.Count); j++)
+                    {
+                        var outp = comp.Params.Output[j];
+                        if (outp == null) continue;
+                        foreach (var rec in savedOutputRecipients[j])
+                        {
+                            if (rec != null && !rec.Sources.Contains(outp))
+                                rec.AddSource(outp);
+                        }
+                    }
+                }
+
+                comp.ExpireSolution(false);
             }
         }
 
@@ -1711,5 +1827,72 @@ namespace Buraqueira_Tools
 
                 form.ShowDialog();
             }
-        }    }
+        }
+    }
+
+    /// <summary>
+    /// Remove metadados estruturais de parâmetros, fios e posição de um GH_LooseChunk antes de chamar
+    /// IGH_Component.Read em um componente vivo no canvas, preservando 100% do estado interno (ex.: GlauxStudioStateJson).
+    /// </summary>
+    internal static class PillVaultChunkSanitizer
+    {
+        private static readonly string[] ChunksToStrip =
+        {
+            "ParameterData",
+            "Attributes",
+            "param_input",
+            "param_output"
+        };
+
+        private static readonly string[] ItemsToStrip =
+        {
+            "InstanceGuid",
+            "Name",
+            "NickName",
+            "Description",
+            "Hidden",
+            "Locked"
+        };
+
+        public static void SanitizeForLiveRestore(GH_LooseChunk chunk)
+        {
+            if (chunk == null) return;
+
+            // Nota: chunk.Chunks e chunk.Items retornam cópias em GH_IO; é obrigatório usar RemoveChunk / RemoveItem!
+            var chunksSnap = chunk.Chunks;
+            if (chunksSnap != null)
+            {
+                foreach (var sub in chunksSnap)
+                {
+                    if (sub == null) continue;
+                    foreach (var name in ChunksToStrip)
+                    {
+                        if (string.Equals(sub.Name, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chunk.RemoveChunk(sub);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            var itemsSnap = chunk.Items;
+            if (itemsSnap != null)
+            {
+                foreach (var it in itemsSnap)
+                {
+                    if (it == null) continue;
+                    foreach (var name in ItemsToStrip)
+                    {
+                        if (string.Equals(it.Name, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (it.HasIndex) chunk.RemoveItem(it.Name, it.Index);
+                            else chunk.RemoveItem(it.Name);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
