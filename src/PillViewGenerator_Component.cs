@@ -369,7 +369,10 @@ namespace Buraqueira_Tools
             if (inApply && targetView != null && targetView.ActiveViewport != null)
             {
                 ApplyViewToViewport(targetView.ActiveViewport, ActiveViewDef, paddedBbox, ProjectionMode);
+                if (doc != null && doc.Views != null && doc.Views.ActiveView != targetView)
+                    doc.Views.ActiveView = targetView;
                 targetView.Redraw();
+                RhinoApp.Wait();
             }
 
             // ==========================================
@@ -608,10 +611,24 @@ namespace Buraqueira_Tools
             if (projMode.Equals("Parallel", StringComparison.OrdinalIgnoreCase)) isParallel = true;
             else if (projMode.Equals("Perspective", StringComparison.OrdinalIgnoreCase)) isParallel = false;
 
-            vp.ChangeToParallelProjection(isParallel);
+            if (isParallel)
+                vp.ChangeToParallelProjection(true);
+            else
+                vp.ChangeToPerspectiveProjection(true, 50.0);
+
+            Vector3d newDir = def.Target - def.CameraLocation;
+            if (newDir.Unitize())
+            {
+                // Se a nova direção for colinear ao CameraUp atual (ex.: troca Right -> Top),
+                // atualiza CameraUp antes de mover a câmera para evitar rotação degenerada.
+                if (Math.Abs(Vector3d.Multiply(newDir, vp.CameraUp)) > 0.98)
+                    vp.CameraUp = def.CameraUp;
+            }
+
             vp.SetCameraLocations(def.Target, def.CameraLocation);
             vp.CameraUp = def.CameraUp;
             vp.ZoomBoundingBox(paddedBbox);
+            vp.CameraUp = def.CameraUp;
         }
 
         private void SaveAllNamedViews(

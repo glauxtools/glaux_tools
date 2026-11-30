@@ -282,17 +282,30 @@ namespace Buraqueira_Tools
                 }
             }
 
-            // 3. Localização do RhinoView
+            // 3. Localização do RhinoView (suporta nome do viewport, busca case-insensitive e Named Views)
             RhinoView view = null;
             var doc = RhinoDoc.ActiveDoc;
             if (doc != null && doc.Views != null)
             {
                 if (!string.IsNullOrWhiteSpace(viewName))
                 {
-                    view = doc.Views.Find(viewName, false);
+                    string trimmedView = viewName.Trim();
+                    view = doc.Views.Find(trimmedView, false);
+                    if (view == null)
+                    {
+                        foreach (var v in doc.Views)
+                        {
+                            if (v?.MainViewport != null &&
+                                string.Equals(v.MainViewport.Name, trimmedView, StringComparison.OrdinalIgnoreCase))
+                            {
+                                view = v;
+                                break;
+                            }
+                        }
+                    }
                     if (view == null && doc.NamedViews != null)
                     {
-                        int namedIdx = doc.NamedViews.FindByName(viewName);
+                        int namedIdx = doc.NamedViews.FindByName(trimmedView);
                         if (namedIdx >= 0)
                         {
                             view = doc.Views.ActiveView;
@@ -304,6 +317,7 @@ namespace Buraqueira_Tools
                             {
                                 doc.NamedViews.Restore(namedIdx, view.ActiveViewport);
                                 view.Redraw();
+                                RhinoApp.Wait();
                             }
                         }
                     }
@@ -368,10 +382,12 @@ namespace Buraqueira_Tools
                 if (requestedMode != null && view.ActiveViewport != null && (originalMode == null || requestedMode.Id != originalMode.Id))
                 {
                     view.ActiveViewport.DisplayMode = requestedMode;
-                    view.Redraw();
-                    RhinoApp.Wait();
                     swapped = true;
                 }
+
+                // Garante que a câmera e o modo de exibição estejam 100% sincronizados antes da captura
+                view.Redraw();
+                RhinoApp.Wait();
 
                 var capture = new ViewCapture
                 {
