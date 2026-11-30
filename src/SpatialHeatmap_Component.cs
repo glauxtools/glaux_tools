@@ -80,6 +80,9 @@ namespace Buraqueira_Tools
         // Cache de matriz para exportação em alta resolução
         public double[,] CachedGridMatrix;
         public double[,] CachedDevMatrix;
+        public bool[,] CachedValidMask;
+        public string CachedMaskDescription = "Automático";
+        public HeatmapShapeMode ShapeMode = HeatmapShapeMode.Auto;
         public double CachedMaxDev = 1.0;
         public bool CachedHasTarget = false;
         public double CachedMinX = 0, CachedMaxX = 1, CachedMinY = 0, CachedMaxY = 1;
@@ -126,9 +129,10 @@ namespace Buraqueira_Tools
             pManager.AddGenericParameter("Target Tolerance & Mask", "TolMask", "Tolerância do Alvo e Máscara de Conformidade (Modo Diagnóstico do Professor).\nPermite diagnosticar visualmente o que está ABAIXO (aquém) e ACIMA (além) do alvo em gradiente tricolor (Azul = Abaixo, Vermelho = Acima) com sobreposição de MÁSCARA contrastante (Magenta, Ciano, Verde, etc.) exatamente nas áreas em conformidade com o TR ideal.\nAceita:\n- Valor de tolerância numérico ou texto (ex: 0.15 ou '10%')\n- Cor da máscara (ex: Magenta, Ciano, Swatch do GH)\n- Texto combinado (ex: '0.15 Magenta', '±10% Ciano', '0.2 Verde').", GH_ParamAccess.item);
             pManager.AddGenericParameter("Display Mode", "Mode", "Modo de Visualização do Heatmap (Escolha entre as 3 Opções):\n0 = Gradiente Contínuo Padrão (Valores Absolutos de Mínimo a Máximo)\n1 = Desvio do Alvo (|v - Target|, de 0 a Desvio Máximo)\n2 = Diagnóstico de Alvo (Sugestão do Professor: Tricolor [Azul/Vermelho] + Máscara de Tolerância [Magenta/Ciano]).\nAceita: 0, 1, 2 ou textos ('Padrão', 'Desvio', 'Diagnóstico', 'Tricolor').\nSe não conectado: adota Modo 2 se houver Alvo e TolMask; Modo 1 se houver Alvo; ou Modo 0.", GH_ParamAccess.item);
 
-            // Acrescentadas por último (16, 17) para não deslocar fios de arquivos .gh existentes
+            // Acrescentadas por último (16, 17, 18) para não deslocar fios de arquivos .gh existentes
             pManager.AddBooleanParameter("Show Value Scale", "ShowScale", "Mostra, ao lado da malha, uma escala vertical com os VALORES DOS DADOS na altura que a malha usa para cada um (ticks, rótulos e linhas de referência). Só aparece quando há deformação em Z ('Z Elevation Scale' ≠ 0 ou normalização). Respeita 'Value Limits' se definido; usa a Unidade de 'Unit'. Padrão: False (visual anterior).", GH_ParamAccess.item, false);
             pManager.AddIntegerParameter("Scale Divisions", "Div", "Quantidade aproximada de marcações da escala de valores (2 a 12). Os valores são arredondados para números legíveis (1, 2, 2.5, 5 × 10ⁿ). Padrão: 5.", GH_ParamAccess.item, 5);
+            pManager.AddGenericParameter("Boundary", "Bnd", "Contorno(s) 2D/3D opcional(is) para recortar o heatmap em qualquer forma irregular (Curva fechada, Polilinha, Superfície, Brep com ou sem furos, ou Malha). Se omitido, o modo Automático já recorta pela forma real dos pontos (trapézio, leque, L, U, círculo, etc.).", GH_ParamAccess.list);
 
             pManager[2].Optional = true;
             pManager[3].Optional = true;
@@ -146,6 +150,7 @@ namespace Buraqueira_Tools
             pManager[15].Optional = true;
             pManager[16].Optional = true;
             pManager[17].Optional = true;
+            pManager[18].Optional = true;
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -351,7 +356,23 @@ namespace Buraqueira_Tools
             _cachedSampleVals = validVals;
             SamplePointsCount = validPts.Count;
 
+            // 8. Contorno(s) explícito(s) opcional(is) (Boundary — entrada 18) para formas irregulares
+            var rawBoundaries = new List<object>();
+            if (Params.Input.Count > 18)
+                DA.GetDataList(18, rawBoundaries);
+            var explicitBoundaries = ExtractBoundaryRegions(rawBoundaries);
+
             var bbox = new BoundingBox(validPts);
+            if (explicitBoundaries.Count > 0)
+            {
+                double bZ = bbox.IsValid ? (bbox.Min.Z + bbox.Max.Z) * 0.5 : 0.0;
+                foreach (var reg in explicitBoundaries)
+                {
+                    if (!reg.IsValid) continue;
+                    bbox.Union(new Point3d(reg.MinX, reg.MinY, bZ));
+                    bbox.Union(new Point3d(reg.MaxX, reg.MaxY, bZ));
+                }
+            }
             if (bbox.Diagonal.Length < 1e-6)
             {
                 bbox.Inflate(1.0, 1.0, 1.0);
@@ -360,8 +381,9 @@ namespace Buraqueira_Tools
             {
                 double dx = bbox.Max.X - bbox.Min.X;
                 double dy = bbox.Max.Y - bbox.Min.Y;
-                double inflX = dx > 1e-6 ? dx * 0.05 : 1.0;
-                double inflY = dy > 1e-6 ? dy * 0.05 : 1.0;
+                double padFrac = explicitBoundaries.Count > 0 ? 0.015 : 0.04;
+                double inflX = dx > 1e-6 ? dx * padFrac : 1.0;
+                double inflY = dy > 1e-6 ? dy * padFrac : 1.0;
                 bbox.Inflate(inflX, inflY, 0.0);
             }
 
@@ -495,6 +517,16 @@ namespace Buraqueira_Tools
                 }
             }
 
+            // Máscara espacial para formas irregulares (Boundary explícito, Auto côncavo/convexo ou Retangular)
+            var samplePt2s = new List<HeatmapPt2>(validPts.Count);
+            for (int i = 0; i < validPts.Count; i++)
+                samplePt2s.Add(new HeatmapPt2(validPts[i].X, validPts[i].Y));
+            bool[,] validMask = SpatialHeatmapMask.BuildMask(
+                samplePt2s, minX, maxX, minY, maxY, nx, ny,
+                ShapeMode, explicitBoundaries, out string maskDesc);
+            CachedValidMask = validMask;
+            CachedMaskDescription = maskDesc;
+
             // 1. Modelo de Inclinação 3D dos Pontos (Plateia / Rake / Topografia)
             PointSlopeModel slopeModel = followSlope ? PointSlopeModel.Build(validPts) : null;
             Has3DSlope = (followSlope && slopeModel != null && slopeModel.HasSlope);
@@ -519,8 +551,11 @@ namespace Buraqueira_Tools
                     {
                         double dev = IsTricolorActive ? (interpVal - idealTarget.Value) : Math.Abs(interpVal - idealTarget.Value);
                         devMatrix[ix, iy] = dev;
-                        double absDev = Math.Abs(interpVal - idealTarget.Value);
-                        if (!userLim.HasValue && absDev > maxDev) maxDev = absDev;
+                        if (validMask[ix, iy])
+                        {
+                            double absDev = Math.Abs(interpVal - idealTarget.Value);
+                            if (!userLim.HasValue && absDev > maxDev) maxDev = absDev;
+                        }
                     }
                 }
             }
@@ -530,14 +565,18 @@ namespace Buraqueira_Tools
             CachedMaxDev = maxDev;
             CachedHasTarget = hasTargetDev;
 
-            // 2. Construção da Malha e Cores (seguindo a inclinação 3D no Rhino)
-            // Determinar extremos reais da distribuição interpolada na grade para normalização fiel de Z
+            // 2. Construção da Malha e Cores (seguindo a inclinação 3D no Rhino e respeitando a máscara irregular)
+            // Determinar extremos reais da distribuição interpolada nos nós VÁLIDOS para normalização fiel de Z
             double gridMinVal = double.MaxValue;
             double gridMaxVal = double.MinValue;
+            double firstValidZ = baseZ;
+            bool foundFirstValidZ = false;
             for (int ix = 0; ix < nx; ix++)
             {
                 for (int iy = 0; iy < ny; iy++)
                 {
+                    if (!validMask[ix, iy]) continue;
+                    if (!foundFirstValidZ) { firstValidZ = gridZMatrix[ix, iy]; foundFirstValidZ = true; }
                     double gv = gridMatrix[ix, iy];
                     if (gv < gridMinVal) gridMinVal = gv;
                     if (gv > gridMaxVal) gridMaxVal = gv;
@@ -548,16 +587,19 @@ namespace Buraqueira_Tools
             double zNormMax = (gridMaxVal > double.MinValue) ? gridMaxVal : dataMax;
             double zNormRange = zNormMax - zNormMin;
 
+            var gridPts3D = new Point3d[nx, ny];
+            var gridCols = new Color[nx, ny];
+            var vertIdx = new int[nx, ny];
+
             for (int ix = 0; ix < nx; ix++)
             {
                 var ghPath = new GH_Path(ix);
-                outGridPts.EnsurePath(ghPath);
-                outGridVals.EnsurePath(ghPath);
-                outDevs.EnsurePath(ghPath);
-
                 double gx = minX + ix * stepX;
                 for (int iy = 0; iy < ny; iy++)
                 {
+                    vertIdx[ix, iy] = -1;
+                    if (!validMask[ix, iy]) continue;
+
                     double gy = minY + iy * stepY;
                     double gz = gridZMatrix[ix, iy];
                     double v = gridMatrix[ix, iy];
@@ -574,45 +616,79 @@ namespace Buraqueira_Tools
                     }
 
                     var pt = new Point3d(gx, gy, vz);
-                    mesh.Vertices.Add((float)pt.X, (float)pt.Y, (float)pt.Z);
+                    gridPts3D[ix, iy] = pt;
 
                     Color c;
+                    double devOut;
                     if (isTricolorActive && idealTarget.HasValue)
                     {
                         c = GetTricolorMaskColor(v, idealTarget.Value, tolAbs, activeMin, activeMax, maskCol);
-                        double devSigned = v - idealTarget.Value;
-                        outDevs.Append(new GH_Number(devSigned), ghPath);
+                        devOut = v - idealTarget.Value;
                     }
                     else if (hasTargetDev)
                     {
                         double dev = devMatrix[ix, iy];
                         double t = Math.Max(0.0, Math.Min(1.0, dev / (maxDev > 1e-9 ? maxDev : 1.0)));
                         c = SampleGradient(colorStops, t);
-                        outDevs.Append(new GH_Number(dev), ghPath);
+                        devOut = dev;
                     }
                     else
                     {
                         double t = Math.Max(0.0, Math.Min(1.0, (v - activeMin) / valSpan));
                         c = SampleGradient(colorStops, t);
-                        outDevs.Append(new GH_Number(idealTarget.HasValue ? (v - idealTarget.Value) : 0.0), ghPath);
+                        devOut = idealTarget.HasValue ? (v - idealTarget.Value) : 0.0;
                     }
 
-                    mesh.VertexColors.Add(c);
-                    outColors.Add(new GH_Colour(c));
+                    gridCols[ix, iy] = c;
                     outGridPts.Append(new GH_Point(pt), ghPath);
                     outGridVals.Append(new GH_Number(v), ghPath);
+                    outDevs.Append(new GH_Number(devOut), ghPath);
                 }
+            }
+
+            int GetOrAddVertex(int gxIdx, int gyIdx)
+            {
+                int idx = vertIdx[gxIdx, gyIdx];
+                if (idx >= 0) return idx;
+                Point3d p = gridPts3D[gxIdx, gyIdx];
+                Color col = gridCols[gxIdx, gyIdx];
+                idx = mesh.Vertices.Add((float)p.X, (float)p.Y, (float)p.Z);
+                mesh.VertexColors.Add(col);
+                outColors.Add(new GH_Colour(col));
+                vertIdx[gxIdx, gyIdx] = idx;
+                return idx;
             }
 
             for (int ix = 0; ix < nx - 1; ix++)
             {
                 for (int iy = 0; iy < ny - 1; iy++)
                 {
-                    int i0 = ix * ny + iy;
-                    int i1 = (ix + 1) * ny + iy;
-                    int i2 = (ix + 1) * ny + (iy + 1);
-                    int i3 = ix * ny + (iy + 1);
-                    mesh.Faces.AddFace(i0, i1, i2, i3);
+                    bool m0 = validMask[ix, iy];
+                    bool m1 = validMask[ix + 1, iy];
+                    bool m2 = validMask[ix + 1, iy + 1];
+                    bool m3 = validMask[ix, iy + 1];
+                    int cntIn = (m0 ? 1 : 0) + (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0);
+
+                    if (cntIn == 4)
+                    {
+                        int i0 = GetOrAddVertex(ix, iy);
+                        int i1 = GetOrAddVertex(ix + 1, iy);
+                        int i2 = GetOrAddVertex(ix + 1, iy + 1);
+                        int i3 = GetOrAddVertex(ix, iy + 1);
+                        mesh.Faces.AddFace(i0, i1, i2, i3);
+                    }
+                    else if (cntIn == 3)
+                    {
+                        // Borda chanfrada limpa em triângulo (reduz serrilhado em trapézios, leques e curvas!)
+                        if (!m0)
+                            mesh.Faces.AddFace(GetOrAddVertex(ix + 1, iy), GetOrAddVertex(ix + 1, iy + 1), GetOrAddVertex(ix, iy + 1));
+                        else if (!m1)
+                            mesh.Faces.AddFace(GetOrAddVertex(ix, iy), GetOrAddVertex(ix + 1, iy + 1), GetOrAddVertex(ix, iy + 1));
+                        else if (!m2)
+                            mesh.Faces.AddFace(GetOrAddVertex(ix, iy), GetOrAddVertex(ix + 1, iy), GetOrAddVertex(ix, iy + 1));
+                        else
+                            mesh.Faces.AddFace(GetOrAddVertex(ix, iy), GetOrAddVertex(ix + 1, iy), GetOrAddVertex(ix + 1, iy + 1));
+                    }
                 }
             }
 
@@ -620,7 +696,7 @@ namespace Buraqueira_Tools
             mesh.Compact();
 
             _cachedMesh = mesh;
-            _cachedBbox = mesh.GetBoundingBox(true);
+            _cachedBbox = mesh.Faces.Count > 0 ? mesh.GetBoundingBox(true) : bbox;
 
             // Escala lateral de valores: só CONSOME a transformação valor → altura já aplicada acima
             // (altura = base + zBase + t·zSpan, ou base + (v − mínimo)·zScale); não altera malha, cores nem interpolação.
@@ -636,8 +712,12 @@ namespace Buraqueira_Tools
                 double scaleLo = manualDomain ? userLim.Value.Min : zNormMin;
                 double scaleHi = manualDomain ? userLim.Value.Max : zNormMax;
 
+                double sx0 = _cachedBbox.IsValid ? _cachedBbox.Min.X : minX;
+                double sx1 = _cachedBbox.IsValid ? _cachedBbox.Max.X : maxX;
+                double sy0 = _cachedBbox.IsValid ? _cachedBbox.Min.Y : minY;
+                double sy1 = _cachedBbox.IsValid ? _cachedBbox.Max.Y : maxY;
                 _zScale = ZScaleBuilder.Build(scaleLo, scaleHi, scaleDivisions, UnitText,
-                    zNormMin, offsetA, offsetB, gridZMatrix[0, 0], minX, maxX, minY, maxY);
+                    zNormMin, offsetA, offsetB, firstValidZ, sx0, sx1, sy0, sy1);
                 if (_zScale == null)
                 {
                     _zScaleNote = "Escala de valores oculta: não há deformação em Z (ZScale = 0 ou sem variação).";
@@ -649,28 +729,33 @@ namespace Buraqueira_Tools
                 }
             }
 
-            // Calcular estatísticas de conformidade com o Alvo (Dentro, Abaixo, Acima)
+            // Calcular estatísticas de conformidade com o Alvo apenas sobre a área VÁLIDA mapeada
             if (IsTricolorActive && idealTarget.HasValue)
             {
                 int cIn = 0, cBelow = 0, cAbove = 0;
-                int totalN = nx * ny;
+                int totalN = 0;
                 for (int ix = 0; ix < nx; ix++)
                 {
                     for (int iy = 0; iy < ny; iy++)
                     {
+                        if (!validMask[ix, iy]) continue;
+                        totalN++;
                         double v = gridMatrix[ix, iy];
                         if (v >= tMin && v <= tMax) cIn++;
                         else if (v < tMin) cBelow++;
                         else cAbove++;
                     }
                 }
-                PercentInTarget = (cIn * 100.0) / totalN;
-                PercentBelowTarget = (cBelow * 100.0) / totalN;
-                PercentAboveTarget = (cAbove * 100.0) / totalN;
+                if (totalN > 0)
+                {
+                    PercentInTarget = (cIn * 100.0) / totalN;
+                    PercentBelowTarget = (cBelow * 100.0) / totalN;
+                    PercentAboveTarget = (cAbove * 100.0) / totalN;
+                }
             }
 
-            // Gerar Imagem 2D do Heatmap para o Painel do Canvas com interpolação suave
-            CanvasHeatmapBmp = RenderCanvasHeatmap(gridMatrix, devMatrix, nx, ny, activeMin, valSpan, maxDev, colorStops, hasTargetDev);
+            // Gerar Imagem 2D do Heatmap para o Painel do Canvas com recorte irregular e interpolação suave
+            CanvasHeatmapBmp = RenderCanvasHeatmap(gridMatrix, devMatrix, validMask, nx, ny, activeMin, valSpan, maxDev, colorStops, hasTargetDev);
 
             // Relatório
             var repBuilder = new StringBuilder();
@@ -681,7 +766,8 @@ namespace Buraqueira_Tools
             repBuilder.AppendLine($"       Unidade:           {UnitText}");
             repBuilder.AppendLine($"       Gradiente Ativo:   {gradientName} ({colorStops.Count} cores de parada)");
             repBuilder.AppendLine($"       Pontos de Amostra: {validPts.Count}");
-            repBuilder.AppendLine($"       Resolução:         {nx} x {ny} ({nx * ny} vértices, {(nx - 1) * (ny - 1)} faces)");
+            repBuilder.AppendLine($"       Forma / Recorte:   {maskDesc}");
+            repBuilder.AppendLine($"       Resolução:         {nx} x {ny} ({mesh.Vertices.Count} vértices, {mesh.Faces.Count} faces)");
             repBuilder.AppendLine($"       IDW Power:         {power:F1}");
             string slopeDesc = "Horizontal Nivelado (Z = " + baseZ.ToString("F2") + ")";
             if (Has3DSlope)
@@ -1056,6 +1142,13 @@ namespace Buraqueira_Tools
                                     c = SampleGradient(ActiveColorStops, t);
                                 }
 
+                                if (CachedValidMask != null &&
+                                    ix < CachedValidMask.GetLength(0) && iy < CachedValidMask.GetLength(1) &&
+                                    !CachedValidMask[ix, iy])
+                                {
+                                    // Mantém o RGB interpolado com Alpha = 0 para evitar halo escuro na interpolação bicúbica
+                                    c = Color.FromArgb(0, c.R, c.G, c.B);
+                                }
                                 rawGridBmp.SetPixel(ix, ny - 1 - iy, c);
                             }
                         }
@@ -1286,6 +1379,30 @@ namespace Buraqueira_Tools
 
             Menu_AppendSeparator(menu);
 
+            var miShapeGroup = Menu_AppendItem(menu, "Forma do Grid / Recorte Irregular");
+            Menu_AppendItem(miShapeGroup.DropDown, "Automático (Contorno ou Forma dos Pontos)", (s, e) =>
+            {
+                RecordUndoEvent("Shape Auto");
+                ShapeMode = HeatmapShapeMode.Auto;
+                ExpireSolution(true);
+            }, true, ShapeMode == HeatmapShapeMode.Auto);
+
+            Menu_AppendItem(miShapeGroup.DropDown, "Envoltória Convexa (Convex Hull)", (s, e) =>
+            {
+                RecordUndoEvent("Shape ConvexHull");
+                ShapeMode = HeatmapShapeMode.ConvexHull;
+                ExpireSolution(true);
+            }, true, ShapeMode == HeatmapShapeMode.ConvexHull);
+
+            Menu_AppendItem(miShapeGroup.DropDown, "Retangular (Bounding Box completo)", (s, e) =>
+            {
+                RecordUndoEvent("Shape Rectangular");
+                ShapeMode = HeatmapShapeMode.Rectangular;
+                ExpireSolution(true);
+            }, true, ShapeMode == HeatmapShapeMode.Rectangular);
+
+            Menu_AppendSeparator(menu);
+
             var miModeGroup = Menu_AppendItem(menu, "Modo de Visualização do Heatmap");
             Menu_AppendItem(miModeGroup.DropDown, "0: Gradiente Padrão (Valores Absolutos)", (s, e) =>
             {
@@ -1326,6 +1443,7 @@ namespace Buraqueira_Tools
             writer.SetBoolean("ShowScaleLines", ShowScaleLines);
             writer.SetBoolean("ShowScaleTitle", ShowScaleTitle);
             writer.SetInt32("DisplayMode", (int)DisplayMode);
+            writer.SetInt32("ShapeMode", (int)ShapeMode);
             writer.SetDouble("TargetTolerance", TargetTolerance);
             writer.SetDrawingColor("TargetMaskColor", TargetMaskColor);
             return base.Write(writer);
@@ -1345,6 +1463,8 @@ namespace Buraqueira_Tools
                 ShowScaleTitle = reader.GetBoolean("ShowScaleTitle");
             if (reader.ItemExists("DisplayMode"))
                 DisplayMode = (HeatmapDisplayMode)reader.GetInt32("DisplayMode");
+            if (reader.ItemExists("ShapeMode"))
+                ShapeMode = (HeatmapShapeMode)reader.GetInt32("ShapeMode");
             if (reader.ItemExists("TargetTolerance"))
                 TargetTolerance = reader.GetDouble("TargetTolerance");
             if (reader.ItemExists("TargetMaskColor"))
@@ -1960,7 +2080,174 @@ namespace Buraqueira_Tools
 
         #endregion
 
-        private Bitmap RenderCanvasHeatmap(double[,] grid, double[,] devs, int nx, int ny, double minVal, double valSpan, double maxDev, List<Color> stops, bool hasTarget)
+        private static List<HeatmapBoundaryRegion2D> ExtractBoundaryRegions(List<object> rawBoundaries)
+        {
+            var regions = new List<HeatmapBoundaryRegion2D>();
+            if (rawBoundaries == null || rawBoundaries.Count == 0) return regions;
+
+            HeatmapPt2[] SampleCurveXY(Curve crv)
+            {
+                if (crv == null || !crv.IsValid) return null;
+                if (crv.TryGetPolyline(out Polyline pl) && pl.Count >= 3)
+                {
+                    int n = pl[0].DistanceTo(pl[pl.Count - 1]) < 1e-5 ? pl.Count - 1 : pl.Count;
+                    if (n >= 3)
+                    {
+                        var arr = new HeatmapPt2[n];
+                        for (int i = 0; i < n; i++) arr[i] = new HeatmapPt2(pl[i].X, pl[i].Y);
+                        return arr;
+                    }
+                }
+                const int samples = 72;
+                double[] tParams = crv.DivideByCount(samples, true);
+                if (tParams != null && tParams.Length >= 3)
+                {
+                    int n = tParams.Length;
+                    if (n >= 4 && crv.PointAt(tParams[0]).DistanceTo(crv.PointAt(tParams[n - 1])) < 1e-5) n--;
+                    var arr = new HeatmapPt2[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        Point3d p = crv.PointAt(tParams[i]);
+                        arr[i] = new HeatmapPt2(p.X, p.Y);
+                    }
+                    return arr;
+                }
+                return null;
+            }
+
+            void AddBrep(Brep brep)
+            {
+                if (brep == null || !brep.IsValid) return;
+                foreach (BrepFace face in brep.Faces)
+                {
+                    if (face?.OuterLoop == null) continue;
+                    using (Curve outerCrv = face.OuterLoop.To3dCurve())
+                    {
+                        var outerPts = SampleCurveXY(outerCrv);
+                        if (outerPts == null || outerPts.Length < 3) continue;
+                        var holes = new List<HeatmapPt2[]>();
+                        foreach (BrepLoop loop in face.Loops)
+                        {
+                            if (loop == null || loop.LoopType != BrepLoopType.Inner) continue;
+                            using (Curve innerCrv = loop.To3dCurve())
+                            {
+                                var innerPts = SampleCurveXY(innerCrv);
+                                if (innerPts != null && innerPts.Length >= 3) holes.Add(innerPts);
+                            }
+                        }
+                        regions.Add(new HeatmapBoundaryRegion2D(outerPts, holes));
+                    }
+                }
+            }
+
+            void AddMesh(Mesh m)
+            {
+                if (m == null || !m.IsValid || m.Vertices.Count < 3) return;
+                Polyline[] naked = m.GetNakedEdges();
+                int added = 0;
+                if (naked != null && naked.Length > 0)
+                {
+                    foreach (Polyline pl in naked)
+                    {
+                        if (pl == null || pl.Count < 3) continue;
+                        int n = pl[0].DistanceTo(pl[pl.Count - 1]) < 1e-5 ? pl.Count - 1 : pl.Count;
+                        if (n < 3) continue;
+                        var pts = new HeatmapPt2[n];
+                        for (int i = 0; i < n; i++) pts[i] = new HeatmapPt2(pl[i].X, pl[i].Y);
+                        regions.Add(new HeatmapBoundaryRegion2D(pts));
+                        added++;
+                    }
+                }
+                if (added == 0)
+                {
+                    var all = new List<HeatmapPt2>(m.Vertices.Count);
+                    for (int i = 0; i < m.Vertices.Count; i++)
+                        all.Add(new HeatmapPt2(m.Vertices[i].X, m.Vertices[i].Y));
+                    var hull = SpatialHeatmapMask.ComputeConvexHull(all);
+                    if (hull.Count >= 3) regions.Add(new HeatmapBoundaryRegion2D(hull.ToArray()));
+                }
+            }
+
+            foreach (var raw in rawBoundaries)
+            {
+                if (raw == null) continue;
+                object obj = raw;
+                if (obj is IGH_Goo goo)
+                {
+                    if (goo is GH_Curve gc && gc.Value != null) obj = gc.Value;
+                    else if (goo is GH_Brep gb && gb.Value != null) obj = gb.Value;
+                    else if (goo is GH_Surface gs && gs.Value != null) obj = gs.Value;
+                    else if (goo is GH_Mesh gm && gm.Value != null) obj = gm.Value;
+                    else if (goo is GH_Rectangle gr && gr.Value.IsValid) obj = gr.Value;
+                    else if (goo is GH_Box gbx && gbx.Value.IsValid) obj = gbx.Value;
+                    else if (goo is GH_Circle gcir && gcir.Value.IsValid) obj = gcir.Value;
+                    else obj = goo.ScriptVariable();
+                }
+
+                if (obj is Curve crv)
+                {
+                    var pts = SampleCurveXY(crv);
+                    if (pts != null && pts.Length >= 3) regions.Add(new HeatmapBoundaryRegion2D(pts));
+                }
+                else if (obj is Brep brep)
+                {
+                    AddBrep(brep);
+                }
+                else if (obj is Surface srf)
+                {
+                    using (Brep b = srf.ToBrep()) AddBrep(b);
+                }
+                else if (obj is Mesh mesh)
+                {
+                    AddMesh(mesh);
+                }
+                else if (obj is Polyline pl && pl.Count >= 3)
+                {
+                    int n = pl[0].DistanceTo(pl[pl.Count - 1]) < 1e-5 ? pl.Count - 1 : pl.Count;
+                    if (n >= 3)
+                    {
+                        var pts = new HeatmapPt2[n];
+                        for (int i = 0; i < n; i++) pts[i] = new HeatmapPt2(pl[i].X, pl[i].Y);
+                        regions.Add(new HeatmapBoundaryRegion2D(pts));
+                    }
+                }
+                else if (obj is Rectangle3d rect && rect.IsValid)
+                {
+                    var pts = new HeatmapPt2[4];
+                    for (int i = 0; i < 4; i++) { var c = rect.Corner(i); pts[i] = new HeatmapPt2(c.X, c.Y); }
+                    regions.Add(new HeatmapBoundaryRegion2D(pts));
+                }
+                else if (obj is Circle cir && cir.IsValid)
+                {
+                    using (Curve nc = cir.ToNurbsCurve())
+                    {
+                        var pts = SampleCurveXY(nc);
+                        if (pts != null && pts.Length >= 3) regions.Add(new HeatmapBoundaryRegion2D(pts));
+                    }
+                }
+                else if (obj is Box box && box.IsValid)
+                {
+                    var bb = box.BoundingBox;
+                    regions.Add(new HeatmapBoundaryRegion2D(new[]
+                    {
+                        new HeatmapPt2(bb.Min.X, bb.Min.Y), new HeatmapPt2(bb.Max.X, bb.Min.Y),
+                        new HeatmapPt2(bb.Max.X, bb.Max.Y), new HeatmapPt2(bb.Min.X, bb.Max.Y)
+                    }));
+                }
+                else if (obj is BoundingBox bb && bb.IsValid)
+                {
+                    regions.Add(new HeatmapBoundaryRegion2D(new[]
+                    {
+                        new HeatmapPt2(bb.Min.X, bb.Min.Y), new HeatmapPt2(bb.Max.X, bb.Min.Y),
+                        new HeatmapPt2(bb.Max.X, bb.Max.Y), new HeatmapPt2(bb.Min.X, bb.Max.Y)
+                    }));
+                }
+            }
+
+            return regions;
+        }
+
+        private Bitmap RenderCanvasHeatmap(double[,] grid, double[,] devs, bool[,] validMask, int nx, int ny, double minVal, double valSpan, double maxDev, List<Color> stops, bool hasTarget)
         {
             int w = 500;
             int h = 350;
@@ -1975,7 +2262,7 @@ namespace Buraqueira_Tools
                     g.FillRectangle(bg, 0, 0, w, h);
                 }
 
-                // Renderizar grade interpolada contínua suave via bicúbico
+                // Renderizar grade interpolada contínua suave via bicúbico (com recorte transparente fora da forma!)
                 using (var rawGridBmp = new Bitmap(nx, ny, PixelFormat.Format32bppArgb))
                 {
                     for (int ix = 0; ix < nx; ix++)
@@ -1991,6 +2278,10 @@ namespace Buraqueira_Tools
                             {
                                 double t = hasTarget ? Math.Max(0, Math.Min(1, devs[ix, iy] / (maxDev > 1e-9 ? maxDev : 1.0))) : Math.Max(0, Math.Min(1, (grid[ix, iy] - minVal) / valSpan));
                                 c = SampleGradient(stops, t);
+                            }
+                            if (validMask != null && !validMask[ix, iy])
+                            {
+                                c = Color.FromArgb(0, c.R, c.G, c.B);
                             }
                             rawGridBmp.SetPixel(ix, ny - 1 - iy, c);
                         }
