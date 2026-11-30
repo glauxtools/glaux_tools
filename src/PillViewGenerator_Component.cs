@@ -262,11 +262,14 @@ namespace Buraqueira_Tools
             var inViews = new List<string>();
             DA.GetDataList(2, inViews);
 
-            // 4. Índice Ativo
-            int inIndex = ActiveViewIndex;
-            if (DA.GetData(3, ref inIndex))
+            // 4. Índice Ativo (só sobrescreve via pino se houver fio conectado; senão preserva navegação pelos botões ◄/►)
+            if (Params.Input.Count > 3 && Params.Input[3].SourceCount > 0)
             {
-                ActiveViewIndex = inIndex;
+                int inIndex = ActiveViewIndex;
+                if (DA.GetData(3, ref inIndex))
+                {
+                    ActiveViewIndex = inIndex;
+                }
             }
 
             // 5. Prefixo de Arquivos / Título
@@ -330,6 +333,7 @@ namespace Buraqueira_Tools
 
             // Ajusta índice ativo com wrap circular
             int safeIdx = ((ActiveViewIndex % viewDefs.Count) + viewDefs.Count) % viewDefs.Count;
+            ActiveViewIndex = safeIdx;
             ActiveViewDef = viewDefs[safeIdx];
 
             // Padded Bounding Box
@@ -922,9 +926,9 @@ namespace Buraqueira_Tools
                     graphics.DrawString(viewSummary, textFont, Brushes.White, badgeRect, sf);
                 }
 
-                // 3. Linha 2: Botão [ Apply View ] e Botão [ 📷 Save Views ]
-                DrawActionPill(graphics, m_btnApplyRect, "🎯 Aplicar Viewport", Color.FromArgb(16, 185, 129)); // Esmeralda
-                DrawActionPill(graphics, m_btnSaveRect, "📷 Salvar Named", Color.FromArgb(99, 102, 241)); // Indigo
+                // 3. Linha 2: Botão [ Aplicar Viewport ] e Botão [ Salvar Named ]
+                DrawActionPill(graphics, m_btnApplyRect, "● Aplicar Viewport", Color.FromArgb(16, 185, 129)); // Esmeralda
+                DrawActionPill(graphics, m_btnSaveRect, "◆ Salvar Named", Color.FromArgb(99, 102, 241)); // Indigo
             }
             else
             {
