@@ -111,7 +111,7 @@ namespace Buraqueira_Tools
             pManager.AddTextParameter("Font Name", "Font", "Família tipográfica do título (ex.: 'Segoe UI', 'Arial', 'Helvetica'). Padrão: 'Segoe UI'.", GH_ParamAccess.item);
             pManager.AddIntegerParameter("Font Size", "Sz", "Tamanho da fonte do título em pixels. Padrão: 36.", GH_ParamAccess.item, 36);
             pManager.AddColourParameter("Title Color", "TCol", "Cor do texto do título. Padrão: Automático (Escuro no layout editorial branco / Branco sobre imagem).", GH_ParamAccess.item, Color.White);
-            pManager.AddGenericParameter("Legend", "Leg", "Legenda de heatmap a sobrepor sobre a imagem. Aceita:\n• Saída 'Heatmap Report' (Rep) do Spatial Grid & Viewport Heatmap — parseia min/max/unidade/gradiente automaticamente.\n• Lista de cores (Palette Stops) — usa como barra de gradiente sem escala numérica.\nExibe barra de gradiente vertical colorida com ticks de escala no canto inferior esquerdo da imagem.", GH_ParamAccess.item);
+            pManager.AddGenericParameter("Legend", "Leg", "Legenda a sobrepor sobre a imagem. Aceita:\n• Texto livre (uma ou várias linhas) — exibe um cartão de legenda no canto inferior esquerdo da imagem (opcionalmente com cor hex por linha, ex.: '[#FF8800] Raios diretos').\n• Saída 'Heatmap Report' (Rep) do Spatial Grid & Viewport Heatmap — exibe barra de gradiente com escala.\n• Lista de cores (Palette Stops) — exibe barra de gradiente.", GH_ParamAccess.item);
             pManager.AddTextParameter("Unit", "U", "Unidade de medida a exibir junto ao título, na barra de escala e no rodapé (ex.: 'dB', 's', 'm', '°C'). Se omitido, extrai automaticamente do Heatmap Report conectado em 'Legend'.", GH_ParamAccess.item);
             pManager.AddTextParameter("Source", "Src", "Fonte / crédito exibido no rodapé da prancha editorial (ex.: 'Glaux Acoustics', 'Estudo de Teatro'). Se omitido, usa a fonte do Heatmap Report ou 'Glaux Tools'. Use '-' para ocultar.", GH_ParamAccess.item);
 
@@ -965,11 +965,21 @@ namespace Buraqueira_Tools
         }
 
         /// <summary>
-        /// Parseia o HeatmapReport e desenha barra de gradiente com escala de valores.
+        /// Parseia o HeatmapReport e desenha barra de gradiente com escala de valores,
+        /// ou desenha um cartão de legenda textual no canto inferior esquerdo quando recebe texto livre.
         /// </summary>
         private void DrawLegendOverlay(Graphics g, int imgW, int imgH)
         {
-            if (!TryParseHeatmapReport(LegendReportText, out var legendData)) return;
+            if (!TryParseHeatmapReport(LegendReportText, out var legendData))
+            {
+                if (!string.IsNullOrWhiteSpace(LegendReportText) && LegendColorStops == null)
+                {
+                    float scale = Math.Max(0.6f, (float)imgW / 1400f);
+                    FontFamily txtFam = ResolveFontFamily(AnnotationFontName);
+                    DrawTextLegendBox(g, new RectangleF(0, 0, imgW, imgH), LegendReportText, txtFam, scale, lightTheme: false);
+                }
+                return;
+            }
             var stops = legendData.ColorStops;
             if (stops == null || stops.Count < 2) return;
 
@@ -1200,6 +1210,12 @@ namespace Buraqueira_Tools
                     g.DrawRectangle(vpBorderPen, vpRect.X, vpRect.Y, vpRect.Width, vpRect.Height);
                 }
 
+                // 2b. Legenda textual livre no canto inferior esquerdo do Viewport (quando Legend não for HeatmapReport nem lista de cores)
+                if (!hasLegend && !string.IsNullOrWhiteSpace(LegendReportText))
+                {
+                    DrawTextLegendBox(g, vpRect, LegendReportText, fam, scale, lightTheme: true);
+                }
+
                 // 3. Escala Lateral Ampliada (quando existir)
                 if (showScale)
                 {
@@ -1408,9 +1424,11 @@ namespace Buraqueira_Tools
             data.Has3DSlope = report.Contains("Plano Inclinado") || report.Contains("Superfície Inclinada") || report.Contains("[3D Slope]");
 
             // Limites Ativos
+            bool hasActiveLimits = false;
             m = Regex.Match(report, @"(?:Limites Ativos|Active Limits):\s+\[([\-\d\.\,]+)\s+\.\.\s+([\-\d\.\,]+)\]\s*(.*)", RegexOptions.IgnoreCase | RegexOptions.Multiline);
             if (m.Success)
             {
+                hasActiveLimits = true;
                 double.TryParse(m.Groups[1].Value.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out data.MinVal);
                 double.TryParse(m.Groups[2].Value.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out data.MaxVal);
 
@@ -1471,8 +1489,126 @@ namespace Buraqueira_Tools
                 data.IdealTargetVal = target;
             }
 
+            // Só considera Heatmap Report se houver marcadores estruturados do relatório (evita confundir texto livre de legenda)
+            bool isHeatmapReport = !string.IsNullOrWhiteSpace(data.GradientName) || data.SamplePointsCount > 0 || data.HasStats || hasActiveLimits;
+            if (!isHeatmapReport) return false;
+
             data.ColorStops = GetCaptureGradientByName(data.GradientName ?? "Turbo");
             return data.ColorStops.Count >= 2;
+        }
+
+        /// <summary>
+        /// Desenha um cartão editorial de legenda textual no canto inferior esquerdo de containerRect.
+        /// Suporta múltiplas linhas, quebra automática de linha e opcionalmente marcador de cor hex no início da linha
+        /// (ex.: "[#FF8800] Raios diretos" ou "(#00BCD4) Reflexões").
+        /// </summary>
+        private static void DrawTextLegendBox(Graphics g, RectangleF containerRect, string rawText, FontFamily fam, float scale, bool lightTheme)
+        {
+            if (string.IsNullOrWhiteSpace(rawText) || containerRect.Width < 80 || containerRect.Height < 60) return;
+
+            string[] rawLines = rawText.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            var parsedLines = new List<(Color? Swatch, string Text)>();
+            var hexRx = new Regex(@"^\s*[\[\(]\s*(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{3})\s*[\]\)]\s*(.*)$");
+
+            foreach (var raw in rawLines)
+            {
+                string line = raw.TrimEnd();
+                if (parsedLines.Count == 0 && string.IsNullOrWhiteSpace(line)) continue;
+                var m = hexRx.Match(line);
+                if (m.Success)
+                {
+                    try
+                    {
+                        Color col = ColorTranslator.FromHtml(m.Groups[1].Value);
+                        parsedLines.Add((col, m.Groups[2].Value.Trim()));
+                        continue;
+                    }
+                    catch { }
+                }
+                parsedLines.Add((null, line));
+            }
+            while (parsedLines.Count > 0 && string.IsNullOrWhiteSpace(parsedLines[parsedLines.Count - 1].Text) && !parsedLines[parsedLines.Count - 1].Swatch.HasValue)
+                parsedLines.RemoveAt(parsedLines.Count - 1);
+            if (parsedLines.Count == 0) return;
+
+            float fontSize = Math.Max(9f, Math.Min(24f, 10.5f * scale));
+            float margin = Math.Max(14f, 22f * scale);
+            float padX = Math.Max(10f, 14f * scale);
+            float padY = Math.Max(8f, 11f * scale);
+            float accentW = Math.Max(3f, 3.5f * scale);
+            float swatchSz = Math.Max(8f, fontSize * 0.85f);
+            float swatchGap = Math.Max(6f, 7f * scale);
+            float lineGap = Math.Max(3f, 4f * scale);
+            float maxBoxW = Math.Max(180f, containerRect.Width * 0.45f);
+            float maxTextW = maxBoxW - padX * 2f - accentW - 6f;
+
+            using (var font = new Font(fam, fontSize, FontStyle.Regular))
+            using (var sf = new StringFormat(StringFormatFlags.LineLimit))
+            {
+                var measured = new List<(Color? Swatch, string Text, float Width, float Height)>();
+                float contentW = 0f;
+                float contentH = 0f;
+
+                foreach (var item in parsedLines)
+                {
+                    float extraW = item.Swatch.HasValue ? (swatchSz + swatchGap) : 0f;
+                    float availW = Math.Max(60f, maxTextW - extraW);
+                    string display = string.IsNullOrEmpty(item.Text) ? " " : item.Text;
+                    SizeF sz = g.MeasureString(display, font, (int)Math.Ceiling(availW), sf);
+                    float lineH = Math.Max(sz.Height, fontSize * 1.35f);
+                    float lineW = Math.Min(availW, sz.Width) + extraW;
+                    measured.Add((item.Swatch, item.Text, lineW, lineH));
+                    if (lineW > contentW) contentW = lineW;
+                    contentH += lineH + lineGap;
+                }
+                if (measured.Count > 0) contentH -= lineGap;
+
+                float boxW = Math.Min(maxBoxW, contentW + padX * 2f + accentW + 6f);
+                float boxH = Math.Min(containerRect.Height - margin * 2f, contentH + padY * 2f);
+                float boxX = containerRect.X + margin;
+                float boxY = containerRect.Bottom - margin - boxH;
+                var boxRect = new RectangleF(boxX, boxY, boxW, boxH);
+
+                Color bgCol = lightTheme ? Color.FromArgb(240, 255, 255, 255) : Color.FromArgb(198, 16, 19, 26);
+                Color borderCol = lightTheme ? Color.FromArgb(203, 213, 225) : Color.FromArgb(110, 80, 100, 130);
+                Color accentCol = lightTheme ? Color.FromArgb(15, 23, 42) : Color.FromArgb(14, 165, 233);
+                Color textCol = lightTheme ? Color.FromArgb(30, 41, 59) : Color.FromArgb(235, 245, 255);
+
+                using (var bgBrush = new SolidBrush(bgCol))
+                using (var borderPen = new Pen(borderCol, Math.Max(1f, 1.1f * scale)))
+                using (var accentBrush = new SolidBrush(accentCol))
+                using (var textBrush = new SolidBrush(textCol))
+                {
+                    g.FillRectangle(bgBrush, boxRect);
+                    g.FillRectangle(accentBrush, boxRect.X, boxRect.Y, accentW, boxRect.Height);
+                    g.DrawRectangle(borderPen, boxRect.X, boxRect.Y, boxRect.Width, boxRect.Height);
+
+                    float curY = boxRect.Y + padY;
+                    float textStartX = boxRect.X + accentW + padX;
+                    foreach (var item in measured)
+                    {
+                        if (curY + item.Height > boxRect.Bottom - padY + 4f) break;
+                        float drawX = textStartX;
+                        if (item.Swatch.HasValue)
+                        {
+                            float swY = curY + (Math.Min(item.Height, fontSize * 1.4f) - swatchSz) * 0.5f;
+                            using (var swBrush = new SolidBrush(item.Swatch.Value))
+                            using (var swPen = new Pen(Color.FromArgb(120, 0, 0, 0), Math.Max(0.8f, 0.8f * scale)))
+                            {
+                                g.FillRectangle(swBrush, drawX, swY, swatchSz, swatchSz);
+                                g.DrawRectangle(swPen, drawX, swY, swatchSz, swatchSz);
+                            }
+                            drawX += swatchSz + swatchGap;
+                        }
+                        if (!string.IsNullOrEmpty(item.Text))
+                        {
+                            var lineRect = new RectangleF(drawX, curY, Math.Max(40f, boxRect.Right - padX - drawX), item.Height + 2f);
+                            g.DrawString(item.Text, font, textBrush, lineRect, sf);
+                        }
+                        curY += item.Height + lineGap;
+                    }
+                }
+            }
         }
 
         private static List<Color> GetCaptureGradientByName(string name)
