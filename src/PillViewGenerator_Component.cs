@@ -483,7 +483,7 @@ namespace Buraqueira_Tools
                 if (string.IsNullOrWhiteSpace(req)) continue;
                 string cleanReq = req.Trim().ToLowerInvariant().Replace(" ", "").Replace("_", "").Replace("-", "");
 
-                if (cleanReq.Contains("alliso") || cleanReq == "isometric" || cleanReq == "isometrics" || cleanReq == "axonometric")
+                if (cleanReq.Contains("alliso") || cleanReq == "isometric" || cleanReq == "isometrics" || cleanReq == "isometrica" || cleanReq == "isométrica" || cleanReq == "isometricas" || cleanReq == "isométricas" || cleanReq == "axonometric")
                 {
                     selected.AddRange(catalog.Where(c => c.Id.StartsWith("Isometric")));
                 }
@@ -491,19 +491,19 @@ namespace Buraqueira_Tools
                 {
                     selected.AddRange(catalog.Where(c => c.Id == "Front" || c.Id == "Back" || c.Id == "Left" || c.Id == "Right" || c.Id == "Top" || c.Id == "Bottom"));
                 }
-                else if (cleanReq.Contains("isone") || cleanReq.Contains("nordeste") || cleanReq == "ne")
+                else if (cleanReq.Contains("isone") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("ne")) || cleanReq.Contains("nordeste") || cleanReq == "ne")
                 {
                     selected.Add(catalog.First(c => c.Id == "Isometric_NE"));
                 }
-                else if (cleanReq.Contains("isonw") || cleanReq.Contains("noroeste") || cleanReq == "nw")
+                else if (cleanReq.Contains("isonw") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("nw")) || cleanReq.Contains("noroeste") || cleanReq == "nw")
                 {
                     selected.Add(catalog.First(c => c.Id == "Isometric_NW"));
                 }
-                else if (cleanReq.Contains("isose") || cleanReq.Contains("sudeste") || cleanReq == "se")
+                else if (cleanReq.Contains("isose") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("se")) || cleanReq.Contains("sudeste") || cleanReq == "se")
                 {
                     selected.Add(catalog.First(c => c.Id == "Isometric_SE"));
                 }
-                else if (cleanReq.Contains("isosw") || cleanReq.Contains("sudoeste") || cleanReq == "sw")
+                else if (cleanReq.Contains("isosw") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("sw")) || cleanReq.Contains("sudoeste") || cleanReq == "sw")
                 {
                     selected.Add(catalog.First(c => c.Id == "Isometric_SW"));
                 }
