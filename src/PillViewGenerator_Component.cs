@@ -590,7 +590,7 @@ namespace Buraqueira_Tools
                 EditorialTitle = editorialTitle,
                 Target = target,
                 CameraLocation = camPos,
-                CameraUp = up,
+                CameraUp = planeY,
                 DirectionToCamera = dirToCam,
                 IsParallel = isParallel,
                 ViewPlane = plane,
@@ -611,24 +611,102 @@ namespace Buraqueira_Tools
             if (projMode.Equals("Parallel", StringComparison.OrdinalIgnoreCase)) isParallel = true;
             else if (projMode.Equals("Perspective", StringComparison.OrdinalIgnoreCase)) isParallel = false;
 
-            if (isParallel)
-                vp.ChangeToParallelProjection(true);
-            else
-                vp.ChangeToPerspectiveProjection(true, 50.0);
+            // 1. Base ortonormal exata da câmera alvo (zero dependência da vista anterior!)
+            PillViewCameraMath.ComputeOrthonormalCameraFrame(
+                def.Target - def.CameraLocation,
+                -def.DirectionToCamera,
+                def.CameraUp,
+                out Vector3d camX,
+                out Vector3d camUp,
+                out Vector3d camDir);
 
-            Vector3d newDir = def.Target - def.CameraLocation;
-            if (newDir.Unitize())
+            double targetDist = Math.Max(1.0, def.CameraLocation.DistanceTo(def.Target));
+
+            // 2. Destrava projeção e aplica um ViewportInfo construído do zero (stateless)
+            vp.LockedProjection = false;
+            bool applied = false;
+            try
             {
-                // Se a nova direção for colinear ao CameraUp atual (ex.: troca Right -> Top),
-                // atualiza CameraUp antes de mover a câmera para evitar rotação degenerada.
-                if (Math.Abs(Vector3d.Multiply(newDir, vp.CameraUp)) > 0.98)
-                    vp.CameraUp = def.CameraUp;
+                using (var vi = new ViewportInfo())
+                {
+                    vi.UnlockCamera();
+                    vi.UnlockFrustumSymmetry();
+                    vi.IsCameraLocationLocked = false;
+                    vi.IsCameraDirectionLocked = false;
+                    vi.IsCameraUpLocked = false;
+
+                    Rectangle bounds = vp.Bounds;
+                    if (bounds.Width > 0 && bounds.Height > 0)
+                        vi.SetScreenPort(bounds);
+
+                    Vector3d safeInitUp = PillViewCameraMath.ComputeSafeIntermediateUp(vi.CameraDirection, camDir, camX);
+
+                    vi.SetCameraLocation(def.CameraLocation);
+                    vi.SetCameraUp(safeInitUp);
+                    vi.SetCameraDirection(camDir);
+                    vi.SetCameraUp(camUp);
+                    vi.TargetPoint = def.Target;
+
+                    if (isParallel)
+                        vi.ChangeToParallelProjection(true);
+                    else
+                        vi.ChangeToPerspectiveProjection(targetDist, true, 50.0);
+
+                    if (bounds.Width > 0 && bounds.Height > 0)
+                        vi.FrustumAspect = (double)bounds.Width / bounds.Height;
+
+                    if (vi.IsValidCamera && vi.IsValidFrustum)
+                        applied = vp.SetViewProjection(vi, true);
+                }
+            }
+            catch
+            {
+                applied = false;
             }
 
-            vp.SetCameraLocations(def.Target, def.CameraLocation);
-            vp.CameraUp = def.CameraUp;
+            bool NeedsOrientationFix()
+            {
+                Vector3d dNow = vp.CameraDirection;
+                Vector3d uNow = vp.CameraUp;
+                if (!dNow.Unitize() || !uNow.Unitize()) return true;
+                return Vector3d.Multiply(dNow, camDir) < 0.999
+                    || Vector3d.Multiply(uNow, camUp) < 0.999
+                    || vp.IsParallelProjection != isParallel;
+            }
+
+            // 3. Verificação / fallback direto com SetToPlanView (paralela) + pivô ortogonal de 2 passos
+            if (!applied || NeedsOrientationFix())
+            {
+                if (isParallel)
+                    vp.ChangeToParallelProjection(true);
+                else
+                    vp.ChangeToPerspectiveProjection(targetDist, true, 50.0);
+
+                if (isParallel)
+                    vp.SetToPlanView(def.Target, camX, camUp, false);
+
+                if (NeedsOrientationFix())
+                {
+                    Vector3d safeUp = PillViewCameraMath.ComputeSafeIntermediateUp(vp.CameraDirection, camDir, camX);
+                    vp.CameraUp = safeUp;
+                    vp.SetCameraDirection(camDir, false);
+                    vp.SetCameraLocation(def.CameraLocation, false);
+                    vp.SetCameraTarget(def.Target, false);
+                    vp.CameraUp = camUp;
+                }
+            }
+
+            // 4. Enquadra o Bounding Box e garante que o eixo/roll permaneceu exato
             vp.ZoomBoundingBox(paddedBbox);
-            vp.CameraUp = def.CameraUp;
+
+            if (NeedsOrientationFix())
+            {
+                Vector3d safeUp = PillViewCameraMath.ComputeSafeIntermediateUp(vp.CameraDirection, camDir, camX);
+                vp.CameraUp = safeUp;
+                vp.SetCameraDirection(camDir, false);
+                vp.CameraUp = camUp;
+                vp.ZoomBoundingBox(paddedBbox);
+            }
         }
 
         private void SaveAllNamedViews(
@@ -1032,6 +1110,91 @@ namespace Buraqueira_Tools
                 }
             }
             return base.RespondToMouseDown(sender, e);
+        }
+    }
+
+    /// <summary>
+    /// Matemática pura de orientação ortonormal de câmera para o PillViewGenerator,
+    /// sem dependência de WinForms/GH_Component ou chamadas nativas (testável em ambiente headless).
+    /// </summary>
+    internal static class PillViewCameraMath
+    {
+        private static bool TryNormalize(Vector3d v, out Vector3d unit)
+        {
+            if (double.IsNaN(v.X) || double.IsNaN(v.Y) || double.IsNaN(v.Z) ||
+                double.IsInfinity(v.X) || double.IsInfinity(v.Y) || double.IsInfinity(v.Z))
+            {
+                unit = Vector3d.Unset;
+                return false;
+            }
+            double len = Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+            if (len < 1e-12)
+            {
+                unit = Vector3d.Unset;
+                return false;
+            }
+            unit = new Vector3d(v.X / len, v.Y / len, v.Z / len);
+            return true;
+        }
+
+        private static double Dot(Vector3d a, Vector3d b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+
+        private static Vector3d Cross(Vector3d a, Vector3d b) =>
+            new Vector3d(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
+
+        public static void ComputeOrthonormalCameraFrame(
+            Vector3d rawCamDir,
+            Vector3d fallbackCamDir,
+            Vector3d rawUp,
+            out Vector3d camX,
+            out Vector3d camUp,
+            out Vector3d camDir)
+        {
+            if (!TryNormalize(rawCamDir, out camDir) && !TryNormalize(fallbackCamDir, out camDir))
+                camDir = new Vector3d(0, 0, -1);
+
+            double dUp = Dot(rawUp, camDir);
+            Vector3d projUp = new Vector3d(rawUp.X - camDir.X * dUp, rawUp.Y - camDir.Y * dUp, rawUp.Z - camDir.Z * dUp);
+            if (!TryNormalize(projUp, out camUp))
+            {
+                Vector3d refAxis = Math.Abs(camDir.Z) < 0.9 ? new Vector3d(0, 0, 1) : new Vector3d(0, 1, 0);
+                double dRef = Dot(refAxis, camDir);
+                Vector3d projRef = new Vector3d(refAxis.X - camDir.X * dRef, refAxis.Y - camDir.Y * dRef, refAxis.Z - camDir.Z * dRef);
+                if (!TryNormalize(projRef, out camUp)) camUp = new Vector3d(0, 1, 0);
+            }
+
+            Vector3d camZ = new Vector3d(-camDir.X, -camDir.Y, -camDir.Z);
+            if (!TryNormalize(Cross(camUp, camZ), out camX)) camX = new Vector3d(1, 0, 0);
+            if (!TryNormalize(Cross(camZ, camX), out camUp)) camUp = new Vector3d(0, 1, 0);
+        }
+
+        /// <summary>
+        /// Calcula um vetor Up temporário estritamente perpendicular tanto à direção atual (fromDir)
+        /// quanto à direção alvo (toDir), eliminando qualquer singularidade/gimbal-lock do ON_Viewport
+        /// em transições como Right → Top, Front ↔ Top, Back ↔ Top ou Top ↔ Bottom.
+        /// </summary>
+        public static Vector3d ComputeSafeIntermediateUp(Vector3d fromDir, Vector3d toDir, Vector3d fallbackOrthoToToDir)
+        {
+            if (TryNormalize(fromDir, out Vector3d fUnit) && TryNormalize(toDir, out Vector3d tUnit))
+            {
+                Vector3d cross = Cross(fUnit, tUnit);
+                double crossLen = Math.Sqrt(cross.X * cross.X + cross.Y * cross.Y + cross.Z * cross.Z);
+                if (crossLen > 0.1)
+                    return new Vector3d(cross.X / crossLen, cross.Y / crossLen, cross.Z / crossLen);
+            }
+            // fromDir e toDir são paralelos ou antiparalelos: qualquer vetor ortogonal a toDir é ortogonal a ambos
+            if (TryNormalize(toDir, out Vector3d tNorm))
+            {
+                double dFb = Dot(fallbackOrthoToToDir, tNorm);
+                Vector3d fb = new Vector3d(
+                    fallbackOrthoToToDir.X - tNorm.X * dFb,
+                    fallbackOrthoToToDir.Y - tNorm.Y * dFb,
+                    fallbackOrthoToToDir.Z - tNorm.Z * dFb);
+                if (TryNormalize(fb, out Vector3d fbUnit)) return fbUnit;
+                Vector3d refAxis = Math.Abs(tNorm.Z) < 0.9 ? new Vector3d(0, 0, 1) : new Vector3d(0, 1, 0);
+                if (TryNormalize(Cross(tNorm, refAxis), out Vector3d orthUnit)) return orthUnit;
+            }
+            return new Vector3d(1, 0, 0);
         }
     }
 }
