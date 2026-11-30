@@ -45,7 +45,7 @@ namespace Buraqueira_Tools
             foreach (var v in Variables)
             {
                 if (!string.IsNullOrEmpty(v.BundleJson)) parts.Add($"{v.ObjectName} [Bundle]");
-                else if (v.ObjectType == "Component") parts.Add($"{v.ObjectName} [Pilha]");
+                else if (v.ObjectType == "Component") parts.Add(PillVaultComponentSummary.FormatComponentTag(v.ObjectName, v.SerializedXml));
                 else if (v.ObjectType == "ControlState") parts.Add($"{v.ObjectName} [Painel]");
                 else if (v.NumberValue.HasValue) parts.Add($"{v.ObjectName}={v.NumberValue.Value:F2}");
                 else if (v.BoolValue.HasValue) parts.Add($"{v.ObjectName}={v.BoolValue.Value}");
@@ -62,6 +62,9 @@ namespace Buraqueira_Tools
         public int ActivePresetIndex { get; set; } = -1;
         public List<Guid> TargetGuids { get; set; } = new List<Guid>();
         public bool SuppressDefaultWires { get; set; } = true;
+        private bool _prevTriggerSave = false;
+        private string _lastExternalSelKey = null;
+        private string _lastApplyDiagnostic = "";
 
         public PillPresetVault_Component()
             : base(
@@ -225,32 +228,36 @@ namespace Buraqueira_Tools
             bool triggerSave = false;
             DA.GetData(2, ref triggerSave);
 
-            if (triggerSave)
+            if (triggerSave && !_prevTriggerSave)
             {
-                CaptureCurrentState(newName);
+                CaptureCurrentState(newName, expireAfter: false);
             }
+            _prevTriggerSave = triggerSave;
 
-            // Selecao externa via entrada 3
+            // Selecao externa via entrada 3 (suporta GH_Integer, GH_Number, GH_String, nome ou índice)
             object rawSel = null;
             if (DA.GetData(3, ref rawSel) && rawSel != null)
             {
-                int targetIdx = -1;
-                if (rawSel is int i) targetIdx = i;
-                else if (rawSel is double d) targetIdx = (int)d;
-                else if (rawSel is string str)
-                {
-                    targetIdx = Presets.FindIndex(p => p.Name.Equals(str, StringComparison.OrdinalIgnoreCase));
-                }
-                else if (rawSel is IGH_Goo goo)
-                {
-                    string gs = goo.ToString();
-                    targetIdx = Presets.FindIndex(p => p.Name.Equals(gs, StringComparison.OrdinalIgnoreCase));
-                }
+                var names = new List<string>(Presets.Count);
+                for (int i = 0; i < Presets.Count; i++) names.Add(Presets[i].Name);
 
-                if (targetIdx >= 0 && targetIdx < Presets.Count && targetIdx != ActivePresetIndex)
+                int targetIdx = PillVaultSelectionResolver.ResolveIndex(rawSel, names, out string selKey);
+                bool selChanged = !string.Equals(selKey, _lastExternalSelKey, StringComparison.Ordinal);
+                _lastExternalSelKey = selKey;
+
+                if (selChanged && targetIdx >= 0 && targetIdx < Presets.Count && targetIdx != ActivePresetIndex)
                 {
                     ApplyVariant(targetIdx);
                 }
+            }
+            else
+            {
+                _lastExternalSelKey = null;
+            }
+
+            if (!string.IsNullOrEmpty(_lastApplyDiagnostic))
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, _lastApplyDiagnostic);
             }
 
             // Obter bundle ativo se existir
@@ -303,6 +310,19 @@ namespace Buraqueira_Tools
                     if (obj == null)
                     {
                         TargetGuids.RemoveAt(i);
+                        continue;
+                    }
+                    if (obj is GH_Group grp)
+                    {
+                        foreach (var member in grp.Objects())
+                        {
+                            if (member == null || member == this || member is GH_Group || member is GH_Scribble || member is GH_Markup) continue;
+                            if (!list.Contains(member))
+                            {
+                                list.Add(member);
+                                CollectUpstream(member, list);
+                            }
+                        }
                         continue;
                     }
                     if (!list.Contains(obj) && obj != this)
@@ -367,13 +387,14 @@ namespace Buraqueira_Tools
             CaptureCurrentState(targetName);
         }
 
-        public void CaptureCurrentState(string variantName)
+        public void CaptureCurrentState(string variantName, bool expireAfter = true)
         {
             if (string.IsNullOrWhiteSpace(variantName))
             {
                 variantName = $"Variante_{Presets.Count + 1}";
             }
 
+            _lastApplyDiagnostic = "";
             var variant = new PillVaultVariant
             {
                 Name = variantName.Trim(),
@@ -381,6 +402,11 @@ namespace Buraqueira_Tools
             };
 
             var monitored = GetMonitoredObjects();
+            if (monitored.Count == 0)
+            {
+                _lastApplyDiagnostic = "Nenhum componente conectado ao Pill Preset Vault. Arraste o conector roxo 'Hub' até o Estúdio ou controles antes de salvar.";
+            }
+
             foreach (var obj in monitored)
             {
                 var pv = new PillVaultVariable
@@ -430,7 +456,10 @@ namespace Buraqueira_Tools
                         comp.Write(chunk);
                         pv.SerializedXml = chunk.Serialize_Xml();
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        _lastApplyDiagnostic = $"Erro ao salvar estado de '{pv.ObjectName}': {ex.Message}";
+                    }
                 }
                 else if (obj is IGH_Param param)
                 {
@@ -444,6 +473,16 @@ namespace Buraqueira_Tools
                             break;
                         }
                         if (data != null) pv.SerializedValues.Add(data.ToString());
+                    }
+                    if (pv.ObjectType == "Param" && param.SourceCount == 0)
+                    {
+                        try
+                        {
+                            var chunk = new GH_LooseChunk("ParamState");
+                            param.Write(chunk);
+                            pv.SerializedXml = chunk.Serialize_Xml();
+                        }
+                        catch { }
                     }
                 }
 
@@ -470,7 +509,10 @@ namespace Buraqueira_Tools
                 doc.Modified();
             }
 
-            ExpireSolution(true);
+            if (expireAfter)
+            {
+                ExpireSolution(true);
+            }
         }
 
         public void ApplyVariant(int index, bool triggerNewSolution = true)
@@ -481,25 +523,63 @@ namespace Buraqueira_Tools
             var doc = OnPingDocument();
             if (doc == null) return;
 
-            Action doApply = () =>
+            Action doApplyBody = () =>
             {
+                _lastApplyDiagnostic = "";
                 var variant = Presets[index];
+                var monitoredFallback = GetMonitoredObjects();
+                int appliedCount = 0;
+
+                if (variant.Variables.Count == 0)
+                {
+                    _lastApplyDiagnostic = $"Variante '{variant.Name}' não tem nenhum objeto gravado. Conecte o Estúdio ou controles ao Vault e clique em SALVAR.";
+                }
+
                 foreach (var v in variant.Variables)
                 {
                     var obj = doc.FindObject(v.ParamGuid, false);
+
+                    // Fallback seguro se o componente foi recriado/colado mas continua monitorado com o mesmo nome e tipo
+                    if (obj == null && monitoredFallback.Count > 0)
+                    {
+                        var candidates = monitoredFallback.FindAll(m =>
+                        {
+                            string mName = string.IsNullOrWhiteSpace(m.NickName) ? m.Name : m.NickName;
+                            if (!string.Equals(mName, v.ObjectName, StringComparison.OrdinalIgnoreCase)) return false;
+                            if (v.ObjectType == "Component") return m is IGH_Component;
+                            if (v.ObjectType == "Slider") return m is GH_NumberSlider;
+                            if (v.ObjectType == "Toggle") return m is GH_BooleanToggle;
+                            if (v.ObjectType == "Panel") return m is GH_Panel;
+                            if (v.ObjectType == "ValueList") return m is GH_ValueList;
+                            if (v.ObjectType == "ControlState") return m is IPillControlStateProvider;
+                            return true;
+                        });
+                        if (candidates.Count == 1)
+                        {
+                            obj = candidates[0];
+                            v.ParamGuid = obj.InstanceGuid;
+                        }
+                    }
+
                     if (obj == null) continue;
 
                     if (obj is GH_NumberSlider slider && v.NumberValue.HasValue)
                     {
                         slider.SetSliderValue((decimal)v.NumberValue.Value);
+                        slider.ExpireSolution(false);
+                        appliedCount++;
                     }
                     else if (obj is GH_BooleanToggle toggle && v.BoolValue.HasValue)
                     {
                         toggle.Value = v.BoolValue.Value;
+                        toggle.ExpireSolution(false);
+                        appliedCount++;
                     }
                     else if (obj is GH_Panel panel && v.TextValue != null)
                     {
                         panel.SetUserText(v.TextValue);
+                        panel.ExpireSolution(false);
+                        appliedCount++;
                     }
                     else if (obj is GH_ValueList vlist && !string.IsNullOrEmpty(v.TextValue))
                     {
@@ -508,6 +588,8 @@ namespace Buraqueira_Tools
                             if (vlist.ListItems[itemIdx].Name.Equals(v.TextValue, StringComparison.OrdinalIgnoreCase))
                             {
                                 vlist.SelectItem(itemIdx);
+                                vlist.ExpireSolution(false);
+                                appliedCount++;
                                 break;
                             }
                         }
@@ -515,35 +597,61 @@ namespace Buraqueira_Tools
                     else if (obj is IPillControlStateProvider provider && v.ObjectType == "ControlState" && v.TextValue != null)
                     {
                         provider.ImportStateLines(v.TextValue.Split('\n'));
+                        if (obj is IGH_ActiveObject activeObj) activeObj.ExpireSolution(false);
+                        appliedCount++;
                     }
                     else if (obj is IGH_Component comp && !string.IsNullOrEmpty(v.SerializedXml))
                     {
-                        ApplyComponentStateSafely(comp, v.SerializedXml);
+                        string err;
+                        if (ApplyComponentStateSafely(comp, v.SerializedXml, out err))
+                        {
+                            appliedCount++;
+                        }
+                        else if (!string.IsNullOrEmpty(err))
+                        {
+                            _lastApplyDiagnostic = $"Erro ao restaurar '{v.ObjectName}': {err}";
+                        }
+                    }
+                    else if (obj is IGH_Param param && param.SourceCount == 0 && !string.IsNullOrEmpty(v.SerializedXml))
+                    {
+                        if (ApplyParamStateSafely(param, v.SerializedXml))
+                        {
+                            appliedCount++;
+                        }
                     }
                 }
 
-                Grasshopper.Instances.RedrawCanvas();
-
-                if (triggerNewSolution)
+                if (variant.Variables.Count > 0 && appliedCount == 0 && string.IsNullOrEmpty(_lastApplyDiagnostic))
                 {
-                    doc.NewSolution(false);
+                    _lastApplyDiagnostic = $"Nenhum componente da variante '{variant.Name}' foi encontrado ou tinha estado gravado.";
                 }
+
+                // Sempre expira o próprio Vault para atualizar Active, Summary e Bundle na saída
+                this.ExpireSolution(false);
+                Grasshopper.Instances.RedrawCanvas();
             };
 
-            if (doc.SolutionState == GH_ProcessStep.Process)
+            if (!triggerNewSolution)
             {
-                EventHandler handler = null;
-                handler = (s, e) =>
+                doApplyBody();
+                return;
+            }
+
+            // Usa ScheduleSolution oficial do Grasshopper: evita colisão com mouse/solução ativa,
+            // garante recálculo completo dos objetos expirados e redesenha a viewport 3D do Rhino.
+            doc.ScheduleSolution(1, d =>
+            {
+                doApplyBody();
+            });
+
+            try
+            {
+                Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
                 {
-                    Rhino.RhinoApp.Idle -= handler;
-                    doApply();
-                };
-                Rhino.RhinoApp.Idle += handler;
+                    try { Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); } catch { }
+                }));
             }
-            else
-            {
-                doApply();
-            }
+            catch { }
         }
 
         /// <summary>
@@ -551,9 +659,10 @@ namespace Buraqueira_Tools
         /// seus fios de entrada/saída, sem recriar seus parâmetros e sem deslocar sua posição no canvas.
         /// Funciona inclusive para variantes já gravadas em arquivos .gh antigos.
         /// </summary>
-        private static void ApplyComponentStateSafely(IGH_Component comp, string serializedXml)
+        private static bool ApplyComponentStateSafely(IGH_Component comp, string serializedXml, out string error)
         {
-            if (comp == null || string.IsNullOrEmpty(serializedXml)) return;
+            error = null;
+            if (comp == null || string.IsNullOrEmpty(serializedXml)) return false;
 
             // 1. Snapshot de segurança de todas as conexões vivas (entradas + saídas) e posição no canvas
             PointF? savedPivot = comp.Attributes != null ? (PointF?)comp.Attributes.Pivot : null;
@@ -574,6 +683,7 @@ namespace Buraqueira_Tools
                 savedOutputRecipients[j] = outp != null ? new List<IGH_Param>(outp.Recipients) : new List<IGH_Param>();
             }
 
+            bool ok = false;
             try
             {
                 var chunk = new GH_LooseChunk("ComponentState");
@@ -607,6 +717,7 @@ namespace Buraqueira_Tools
                 PillVaultChunkSanitizer.SanitizeForLiveRestore(chunk);
 
                 comp.Read(chunk);
+                ok = true;
 
                 // 4. Aplica PersistentData somente em entradas desconectadas que suportam leitura de dados persistentes
                 foreach (var kv in unconnectedPersistent)
@@ -627,7 +738,10 @@ namespace Buraqueira_Tools
                     catch { }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
             finally
             {
                 // 5. Rede de segurança: garante que NENHUMA conexão de entrada/saída nem a posição no canvas foram perdidas
@@ -667,6 +781,39 @@ namespace Buraqueira_Tools
 
                 comp.ExpireSolution(false);
             }
+            return ok;
+        }
+
+        private static bool ApplyParamStateSafely(IGH_Param param, string serializedXml)
+        {
+            if (param == null || string.IsNullOrEmpty(serializedXml)) return false;
+            PointF? savedPivot = param.Attributes != null ? (PointF?)param.Attributes.Pivot : null;
+            var savedRecipients = new List<IGH_Param>(param.Recipients);
+            bool ok = false;
+            try
+            {
+                var chunk = new GH_LooseChunk("ParamState");
+                chunk.Deserialize_Xml(serializedXml);
+                PillVaultChunkSanitizer.SanitizeForLiveRestore(chunk);
+                param.Read(chunk);
+                ok = true;
+            }
+            catch { }
+            finally
+            {
+                if (savedPivot.HasValue && param.Attributes != null && param.Attributes.Pivot != savedPivot.Value)
+                {
+                    param.Attributes.Pivot = savedPivot.Value;
+                    param.Attributes.ExpireLayout();
+                }
+                foreach (var rec in savedRecipients)
+                {
+                    if (rec != null && !rec.Sources.Contains(param))
+                        rec.AddSource(param);
+                }
+                param.ExpireSolution(false);
+            }
+            return ok;
         }
 
         public void DeleteVariant(int index)
@@ -1000,15 +1147,25 @@ namespace Buraqueira_Tools
             if (doc != null)
             {
                 IGH_DocumentObject hitObj = null;
-                foreach (var obj in doc.Objects)
+                IGH_DocumentObject fallbackGroup = null;
+                // Percorre do topo para o fundo (z-order inverso) e ignora grupos/anotações quando há um componente real sob o cursor
+                for (int i = doc.Objects.Count - 1; i >= 0; i--)
                 {
-                    if (obj == _attr.DocObject) continue;
+                    var obj = doc.Objects[i];
+                    if (obj == null || obj == _attr.DocObject) continue;
+                    if (obj is GH_Scribble || obj is GH_Markup) continue;
                     if (obj.Attributes != null && obj.Attributes.Bounds.Contains(e.CanvasLocation))
                     {
+                        if (obj is GH_Group)
+                        {
+                            if (fallbackGroup == null) fallbackGroup = obj;
+                            continue;
+                        }
                         hitObj = obj;
                         break;
                     }
                 }
+                if (hitObj == null) hitObj = fallbackGroup;
 
                 if (hitObj != null)
                 {
@@ -1573,14 +1730,15 @@ namespace Buraqueira_Tools
                     cmb.Items.Add(p.Name);
                 }
 
-                if (!string.IsNullOrEmpty(curActiveName))
+                // Sugere sempre um nome novo único para evitar sobrescrever acidentalmente a variante ativa ao clicar [+ NOVA]
+                int nextNum = Vault.Presets.Count + 1;
+                string suggested = $"Opcao_{nextNum}";
+                while (Vault.Presets.Exists(p => p.Name.Equals(suggested, StringComparison.OrdinalIgnoreCase)))
                 {
-                    cmb.Text = curActiveName;
+                    nextNum++;
+                    suggested = $"Opcao_{nextNum}";
                 }
-                else
-                {
-                    cmb.Text = $"Opcao_{Vault.Presets.Count + 1}";
-                }
+                cmb.Text = suggested;
 
                 var btnOverwrite = new Button
                 {
@@ -1892,6 +2050,181 @@ namespace Buraqueira_Tools
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resolve o índice de variante a partir da entrada genérica 'Select Variant' (Sel),
+    /// suportando GH_Integer, GH_Number, GH_String, GH_ObjectWrapper, int/double/string e busca por nome ou índice.
+    /// </summary>
+    internal static class PillVaultSelectionResolver
+    {
+        public static int ResolveIndex(object rawSel, IReadOnlyList<string> presetNames, out string normalizedKey)
+        {
+            normalizedKey = null;
+            if (rawSel == null || presetNames == null || presetNames.Count == 0) return -1;
+
+            // Desembrulha GH_ObjectWrapper recursivamente
+            while (rawSel is GH_ObjectWrapper wrap && wrap.Value != null && !ReferenceEquals(wrap.Value, rawSel))
+                rawSel = wrap.Value;
+
+            if (rawSel is GH_Integer ghInt)
+            {
+                normalizedKey = "I:" + ghInt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return (ghInt.Value >= 0 && ghInt.Value < presetNames.Count) ? ghInt.Value : -1;
+            }
+            if (rawSel is GH_Number ghNum)
+            {
+                int idx = (int)Math.Round(ghNum.Value);
+                normalizedKey = "I:" + idx.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return (idx >= 0 && idx < presetNames.Count) ? idx : -1;
+            }
+            if (rawSel is int iVal)
+            {
+                normalizedKey = "I:" + iVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return (iVal >= 0 && iVal < presetNames.Count) ? iVal : -1;
+            }
+            if (rawSel is double dVal)
+            {
+                int idx = (int)Math.Round(dVal);
+                normalizedKey = "I:" + idx.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return (idx >= 0 && idx < presetNames.Count) ? idx : -1;
+            }
+
+            string text = null;
+            if (rawSel is GH_String ghStr) text = ghStr.Value;
+            else if (rawSel is string s) text = s;
+            else if (rawSel is IGH_Goo goo)
+            {
+                if (goo.CastTo(out int castInt))
+                {
+                    normalizedKey = "I:" + castInt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    return (castInt >= 0 && castInt < presetNames.Count) ? castInt : -1;
+                }
+                text = goo.ToString();
+            }
+            else
+            {
+                text = rawSel.ToString();
+            }
+
+            text = (text ?? "").Trim();
+            if (text.Length == 0) return -1;
+            normalizedKey = "S:" + text;
+
+            // 1. Correspondência exata por nome (case-insensitive)
+            for (int k = 0; k < presetNames.Count; k++)
+            {
+                if (string.Equals(presetNames[k]?.Trim(), text, StringComparison.OrdinalIgnoreCase))
+                    return k;
+            }
+
+            // 2. Fallback: texto numérico ("0", "1", "2"...)
+            if (int.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedIdx))
+            {
+                if (parsedIdx >= 0 && parsedIdx < presetNames.Count) return parsedIdx;
+            }
+            if (double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedDbl))
+            {
+                int idx = (int)Math.Round(parsedDbl);
+                if (idx >= 0 && idx < presetNames.Count) return idx;
+            }
+
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// Gera resumo legível + hash curto do estado serializado de componentes (ex.: Estúdio de Teatro 3D)
+    /// para o usuário conferir instantaneamente se duas variantes salvas realmente diferem.
+    /// </summary>
+    internal static class PillVaultComponentSummary
+    {
+        public static string FormatComponentTag(string objectName, string serializedXml)
+        {
+            string name = string.IsNullOrWhiteSpace(objectName) ? "Pilha" : objectName;
+            if (string.IsNullOrEmpty(serializedXml))
+                return $"{name} [Pilha vazia!]";
+
+            // Extrai assinatura estável apenas do estado interno (ignorando metadados de XML)
+            string core = serializedXml;
+            string studioInfo = TryExtractTheaterStudioSnippet(serializedXml, out string studioJson);
+            if (!string.IsNullOrEmpty(studioJson)) core = studioJson;
+
+            string hash = ComputeShortHash(core);
+            if (!string.IsNullOrEmpty(studioInfo))
+                return $"{name} [{studioInfo} · #{hash}]";
+
+            return $"{name} [Pilha #{hash}]";
+        }
+
+        private static string TryExtractTheaterStudioSnippet(string xml, out string json)
+        {
+            json = null;
+            if (string.IsNullOrEmpty(xml) || xml.IndexOf("GlauxStudioStateJson", StringComparison.Ordinal) < 0)
+                return null;
+
+            try
+            {
+                var chunk = new GH_LooseChunk("ComponentState");
+                chunk.Deserialize_Xml(xml);
+                string s = null;
+                if (!chunk.TryGetString("GlauxStudioStateJson", ref s) || string.IsNullOrWhiteSpace(s))
+                    return null;
+                json = s;
+
+                var parts = new List<string>();
+                string filas = ExtractJsonScalar(s, "QuantidadeFilas");
+                string boca = ExtractJsonScalar(s, "LarguraBocaCena");
+                string balc = ExtractJsonScalar(s, "TemBalcao");
+                string trechos = ExtractJsonScalar(s, "TrechosPlateia");
+
+                if (!string.IsNullOrEmpty(filas)) parts.Add($"{filas}f");
+                if (!string.IsNullOrEmpty(boca)) parts.Add($"boca {boca}m");
+                if (string.Equals(balc, "true", StringComparison.OrdinalIgnoreCase)) parts.Add("c/balc");
+                if (!string.IsNullOrEmpty(trechos)) parts.Add($"{trechos}tr");
+
+                return parts.Count > 0 ? string.Join(" · ", parts) : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ExtractJsonScalar(string json, string key)
+        {
+            string token = "\"" + key + "\"";
+            int idx = json.IndexOf(token, StringComparison.Ordinal);
+            if (idx < 0) return null;
+            int colon = json.IndexOf(':', idx + token.Length);
+            if (colon < 0) return null;
+            int i = colon + 1;
+            while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+            if (i >= json.Length) return null;
+            int start = i;
+            if (json[i] == '"')
+            {
+                start = i + 1;
+                int end = json.IndexOf('"', start);
+                return end > start ? json.Substring(start, end - start) : null;
+            }
+            while (i < json.Length && json[i] != ',' && json[i] != '}' && json[i] != ']' && !char.IsWhiteSpace(json[i])) i++;
+            return i > start ? json.Substring(start, i - start) : null;
+        }
+
+        private static string ComputeShortHash(string text)
+        {
+            unchecked
+            {
+                uint h = 2166136261u;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    h ^= text[i];
+                    h *= 16777619u;
+                }
+                return (h & 0xFFFFu).ToString("X4");
             }
         }
     }
