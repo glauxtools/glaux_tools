@@ -112,5 +112,101 @@ namespace Glaux_Tools.Tests
 
             Assert.Equal(nx * ny, active);
         }
+
+        [Fact]
+        public void DetectDominantAxisAngle_RotatedLShapedGrid_RecoversExactAngle()
+        {
+            // Grade em L rotacionada em +9.5° (caso real da planta do usuário)
+            double trueAngleDeg = 9.5;
+            double trueAngleRad = trueAngleDeg * Math.PI / 180.0;
+            var worldFrame = HeatmapGridFrame2D.FromAngle(15.0, -4.0, trueAngleRad);
+
+            var ptsWorld = new List<HeatmapPt2>();
+            for (int u = 0; u <= 20; u++)
+            {
+                for (int v = 0; v <= 12; v++)
+                {
+                    // Recorte côncavo em L na parte inferior esquerda (u < 13 && v < 5)
+                    if (u < 13 && v < 5) continue;
+                    ptsWorld.Add(worldFrame.ToWorld(u * 0.5, v * 0.5));
+                }
+            }
+
+            double detectedRad = SpatialHeatmapMask.DetectDominantAxisAngle(ptsWorld);
+            double detectedDeg = detectedRad * 180.0 / Math.PI;
+
+            Assert.InRange(Math.Abs(detectedDeg - trueAngleDeg), 0.0, 0.25);
+        }
+
+        [Fact]
+        public void DetectDominantAxisAngle_RotatedExplicitBoundary_RecoversExactAngle()
+        {
+            double trueAngleDeg = -22.0;
+            double trueAngleRad = trueAngleDeg * Math.PI / 180.0;
+            var frame = HeatmapGridFrame2D.FromAngle(0.0, 0.0, trueAngleRad);
+
+            var localOuter = new[]
+            {
+                new HeatmapPt2(0, 5), new HeatmapPt2(12, 5), new HeatmapPt2(12, 0),
+                new HeatmapPt2(20, 0), new HeatmapPt2(20, 12), new HeatmapPt2(0, 12)
+            };
+            var worldOuter = new HeatmapPt2[localOuter.Length];
+            for (int i = 0; i < localOuter.Length; i++)
+                worldOuter[i] = frame.ToWorld(localOuter[i].X, localOuter[i].Y);
+
+            var region = new HeatmapBoundaryRegion2D(worldOuter);
+            double detectedRad = SpatialHeatmapMask.DetectDominantAxisAngle(null, new[] { region });
+            double detectedDeg = detectedRad * 180.0 / Math.PI;
+
+            Assert.InRange(Math.Abs(detectedDeg - trueAngleDeg), 0.0, 0.15);
+        }
+
+        [Fact]
+        public void AutoAlignedFrame_RotatedLShapedRoom_ClipsConcaveNotchAndAlignsBoundsTightly()
+        {
+            double trueAngleRad = 10.0 * Math.PI / 180.0;
+            var worldFrame = HeatmapGridFrame2D.FromAngle(10.0, 20.0, trueAngleRad);
+
+            var ptsWorld = new List<HeatmapPt2>();
+            for (int u = 0; u <= 20; u++)
+            {
+                for (int v = 0; v <= 12; v++)
+                {
+                    if (u < 13 && v < 5) continue; // Recorte côncavo em L
+                    ptsWorld.Add(worldFrame.ToWorld(u * 0.5, v * 0.5));
+                }
+            }
+
+            double detectedRad = SpatialHeatmapMask.DetectDominantAxisAngle(ptsWorld);
+            var alignedFrame = HeatmapGridFrame2D.FromAngle(10.0, 20.0, detectedRad);
+
+            var localPts = new List<HeatmapPt2>(ptsWorld.Count);
+            double minU = double.PositiveInfinity, maxU = double.NegativeInfinity;
+            double minV = double.PositiveInfinity, maxV = double.NegativeInfinity;
+            foreach (var p in ptsWorld)
+            {
+                var lp = alignedFrame.ToLocal(p.X, p.Y);
+                localPts.Add(lp);
+                if (lp.X < minU) minU = lp.X;
+                if (lp.X > maxU) maxU = lp.X;
+                if (lp.Y < minV) minV = lp.Y;
+                if (lp.Y > maxV) maxV = lp.Y;
+            }
+
+            int nx = 41, ny = 41;
+            bool[,] mask = SpatialHeatmapMask.BuildMask(
+                localPts, minU, maxU, minV, maxV, nx, ny,
+                HeatmapShapeMode.Auto, null, out string desc);
+
+            // Quadrante côncavo vazio (u baixo, v baixo -> ix=8, iy=5) deve ser recortado (false)
+            Assert.False(mask[8, 5], "Recorte côncavo vazio da sala em L rotacionada deve ser excluído");
+            // Braço esquerdo superior (u baixo, v alto -> ix=5, iy=35) deve estar ativo (true)
+            Assert.True(mask[5, 35], "Braço esquerdo superior da sala em L deve estar preenchido");
+            // Braço direito inferior (u alto, v baixo -> ix=35, iy=5) deve estar ativo (true)
+            Assert.True(mask[35, 5], "Braço direito inferior da sala em L deve estar preenchido");
+            // Canto superior direito (u alto, v alto -> ix=38, iy=38) deve estar ativo (alinhado sem desperdiçar cantos)
+            Assert.True(mask[38, 38], "Canto superior direito alinhado ao eixo deve estar preenchido");
+            Assert.Contains("Irregular", desc);
+        }
     }
 }

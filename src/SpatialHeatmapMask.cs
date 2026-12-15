@@ -25,6 +25,63 @@ namespace Buraqueira_Tools
         ConvexHull = 2
     }
 
+    /// <summary>
+    /// Modo de alinhamento dos eixos (U, V) da grade do heatmap.
+    /// </summary>
+    public enum HeatmapAlignMode
+    {
+        /// <summary>
+        /// Detecta automaticamente o ângulo dominante da grade de pontos ou do contorno Boundary
+        /// (ideal para plantas/salas rotacionadas em relação ao World XY).
+        /// </summary>
+        Auto = 0,
+
+        /// <summary>
+        /// Mantém a grade alinhada aos eixos globais World XY (0°).
+        /// </summary>
+        WorldXY = 1
+    }
+
+    /// <summary>
+    /// Sistema de coordenadas 2D (origem + rotação) que alinha a grade (U, V) do heatmap ao eixo dominante da sala/nuvem.
+    /// </summary>
+    public readonly struct HeatmapGridFrame2D
+    {
+        public readonly double OriginX;
+        public readonly double OriginY;
+        public readonly double AngleRad;
+        public readonly double Cos;
+        public readonly double Sin;
+
+        public HeatmapGridFrame2D(double originX, double originY, double angleRad)
+        {
+            OriginX = originX;
+            OriginY = originY;
+            AngleRad = angleRad;
+            Cos = Math.Cos(angleRad);
+            Sin = Math.Sin(angleRad);
+        }
+
+        public double AngleDeg => AngleRad * (180.0 / Math.PI);
+
+        public static HeatmapGridFrame2D Identity => new HeatmapGridFrame2D(0.0, 0.0, 0.0);
+
+        public static HeatmapGridFrame2D FromAngle(double originX, double originY, double angleRad) =>
+            new HeatmapGridFrame2D(originX, originY, angleRad);
+
+        public HeatmapPt2 ToLocal(double x, double y)
+        {
+            double dx = x - OriginX;
+            double dy = y - OriginY;
+            return new HeatmapPt2(dx * Cos + dy * Sin, -dx * Sin + dy * Cos);
+        }
+
+        public HeatmapPt2 ToWorld(double u, double v)
+        {
+            return new HeatmapPt2(OriginX + u * Cos - v * Sin, OriginY + u * Sin + v * Cos);
+        }
+    }
+
     public readonly struct HeatmapPt2
     {
         public readonly double X;
@@ -107,6 +164,134 @@ namespace Buraqueira_Tools
     /// </summary>
     public static class SpatialHeatmapMask
     {
+        /// <summary>
+        /// Detecta o ângulo dominante (em radianos, no intervalo (-45°, +45°]) de uma grade de pontos
+        /// ou de contornos explícitos usando média circular de simetria quádrupla (4θ).
+        /// Retorna 0.0 (World XY) se não houver direção dominante coerente ou se já estiver alinhado.
+        /// </summary>
+        public static double DetectDominantAxisAngle(
+            IReadOnlyList<HeatmapPt2> samplePts,
+            IReadOnlyList<HeatmapBoundaryRegion2D> explicitBoundaries = null)
+        {
+            const double minCoherence = 0.25;
+            const double snapZeroRad = 0.25 * Math.PI / 180.0; // < 0.25° -> World XY exato
+
+            // 1. Prioridade: arestas dos contornos explícitos (ponderadas pelo comprimento)
+            if (explicitBoundaries != null && explicitBoundaries.Count > 0)
+            {
+                double sumCos = 0.0, sumSin = 0.0, weightSum = 0.0;
+                for (int r = 0; r < explicitBoundaries.Count; r++)
+                {
+                    var reg = explicitBoundaries[r];
+                    if (reg == null || !reg.IsValid) continue;
+                    var poly = reg.Outer;
+                    int n = poly.Length;
+                    for (int i = 0, j = n - 1; i < n; j = i++)
+                    {
+                        double dx = poly[i].X - poly[j].X;
+                        double dy = poly[i].Y - poly[j].Y;
+                        double len = Math.Sqrt(dx * dx + dy * dy);
+                        if (len < 1e-6) continue;
+                        double ang = Math.Atan2(dy, dx);
+                        sumCos += len * Math.Cos(4.0 * ang);
+                        sumSin += len * Math.Sin(4.0 * ang);
+                        weightSum += len;
+                    }
+                }
+
+                if (weightSum > 1e-6)
+                {
+                    double coherence = Math.Sqrt(sumCos * sumCos + sumSin * sumSin) / weightSum;
+                    if (coherence >= minCoherence)
+                    {
+                        double theta = 0.25 * Math.Atan2(sumSin, sumCos);
+                        return Math.Abs(theta) < snapZeroRad ? 0.0 : theta;
+                    }
+                }
+            }
+
+            // 2. Nuvem de pontos: direção ao vizinho mais próximo (simetria 90° -> 4θ)
+            if (samplePts == null || samplePts.Count < 4) return 0.0;
+
+            int nPts = samplePts.Count;
+            int stride = nPts > 1200 ? Math.Max(1, nPts / 600) : 1;
+            double pSumCos = 0.0, pSumSin = 0.0;
+            int pCount = 0;
+
+            for (int i = 0; i < nPts; i += stride)
+            {
+                double px = samplePts[i].X, py = samplePts[i].Y;
+                if (double.IsNaN(px) || double.IsNaN(py) || double.IsInfinity(px) || double.IsInfinity(py))
+                    continue;
+
+                double bestDistSq = double.PositiveInfinity;
+                double bestDx = 0.0, bestDy = 0.0;
+
+                for (int j = 0; j < nPts; j++)
+                {
+                    if (i == j) continue;
+                    double dx = samplePts[j].X - px;
+                    double dy = samplePts[j].Y - py;
+                    double dSq = dx * dx + dy * dy;
+                    if (dSq > 1e-12 && dSq < bestDistSq)
+                    {
+                        bestDistSq = dSq;
+                        bestDx = dx;
+                        bestDy = dy;
+                    }
+                }
+
+                if (!double.IsInfinity(bestDistSq))
+                {
+                    double ang = Math.Atan2(bestDy, bestDx);
+                    pSumCos += Math.Cos(4.0 * ang);
+                    pSumSin += Math.Sin(4.0 * ang);
+                    pCount++;
+                }
+            }
+
+            if (pCount >= 3)
+            {
+                double coherence = Math.Sqrt(pSumCos * pSumCos + pSumSin * pSumSin) / pCount;
+                if (coherence >= minCoherence)
+                {
+                    double theta = 0.25 * Math.Atan2(pSumSin, pSumCos);
+                    return Math.Abs(theta) < snapZeroRad ? 0.0 : theta;
+                }
+            }
+
+            return 0.0;
+        }
+
+        /// <summary>
+        /// Projeta uma região de contorno 2D (polígono externo + furos) para o sistema local (U, V) do frame.
+        /// </summary>
+        public static HeatmapBoundaryRegion2D TransformRegionToLocal(HeatmapBoundaryRegion2D reg, HeatmapGridFrame2D frame)
+        {
+            if (reg == null || !reg.IsValid) return reg;
+
+            var localOuter = new HeatmapPt2[reg.Outer.Length];
+            for (int i = 0; i < reg.Outer.Length; i++)
+                localOuter[i] = frame.ToLocal(reg.Outer[i].X, reg.Outer[i].Y);
+
+            List<HeatmapPt2[]> localHoles = null;
+            if (reg.Holes != null && reg.Holes.Count > 0)
+            {
+                localHoles = new List<HeatmapPt2[]>(reg.Holes.Count);
+                for (int h = 0; h < reg.Holes.Count; h++)
+                {
+                    var hole = reg.Holes[h];
+                    if (hole == null || hole.Length < 3) continue;
+                    var lh = new HeatmapPt2[hole.Length];
+                    for (int i = 0; i < hole.Length; i++)
+                        lh[i] = frame.ToLocal(hole[i].X, hole[i].Y);
+                    localHoles.Add(lh);
+                }
+            }
+
+            return new HeatmapBoundaryRegion2D(localOuter, localHoles);
+        }
+
         public static List<HeatmapPt2> ComputeConvexHull(IReadOnlyList<HeatmapPt2> points)
         {
             var hull = new List<HeatmapPt2>();

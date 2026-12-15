@@ -83,6 +83,9 @@ namespace Buraqueira_Tools
         public bool[,] CachedValidMask;
         public string CachedMaskDescription = "Automático";
         public HeatmapShapeMode ShapeMode = HeatmapShapeMode.Auto;
+        public HeatmapAlignMode AlignMode = HeatmapAlignMode.Auto;
+        public double CachedGridAngleDeg = 0.0;
+        public string CachedAlignDescription = "Automático";
         public double CachedMaxDev = 1.0;
         public bool CachedHasTarget = false;
         public double CachedMinX = 0, CachedMaxX = 1, CachedMinY = 0, CachedMaxY = 1;
@@ -133,6 +136,7 @@ namespace Buraqueira_Tools
             pManager.AddBooleanParameter("Show Value Scale", "ShowScale", "Mostra, ao lado da malha, uma escala vertical com os VALORES DOS DADOS na altura que a malha usa para cada um (ticks, rótulos e linhas de referência). Só aparece quando há deformação em Z ('Z Elevation Scale' ≠ 0 ou normalização). Respeita 'Value Limits' se definido; usa a Unidade de 'Unit'. Padrão: False (visual anterior).", GH_ParamAccess.item, false);
             pManager.AddIntegerParameter("Scale Divisions", "Div", "Quantidade aproximada de marcações da escala de valores (2 a 12). Os valores são arredondados para números legíveis (1, 2, 2.5, 5 × 10ⁿ). Padrão: 5.", GH_ParamAccess.item, 5);
             pManager.AddGenericParameter("Boundary", "Bnd", "Contorno(s) 2D/3D opcional(is) para recortar o heatmap em qualquer forma irregular (Curva fechada, Polilinha, Superfície, Brep com ou sem furos, ou Malha). Se omitido, o modo Automático já recorta pela forma real dos pontos (trapézio, leque, L, U, círculo, etc.).", GH_ParamAccess.list);
+            pManager.AddGenericParameter("Grid Plane / Axis", "Axis", "Plano, Vetor, Linha, Curva ou Ângulo (em graus) opcional para alinhar os eixos (U, V) da grade do heatmap.\nSe omitido e o modo de alinhamento for Automático, o componente detecta automaticamente o eixo principal da grade de pontos ou do contorno Boundary.", GH_ParamAccess.item);
 
             pManager[2].Optional = true;
             pManager[3].Optional = true;
@@ -151,6 +155,7 @@ namespace Buraqueira_Tools
             pManager[16].Optional = true;
             pManager[17].Optional = true;
             pManager[18].Optional = true;
+            pManager[19].Optional = true;
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -362,6 +367,90 @@ namespace Buraqueira_Tools
                 DA.GetDataList(18, rawBoundaries);
             var explicitBoundaries = ExtractBoundaryRegions(rawBoundaries);
 
+            // 9. Eixo / Plano opcional (Axis — entrada 19) ou detecção automática do eixo dominante da grade
+            object rawAxis = null;
+            if (Params.Input.Count > 19)
+                DA.GetData(19, ref rawAxis);
+
+            var samplePt2sWorld = new List<HeatmapPt2>(validPts.Count);
+            double sumX = 0.0, sumY = 0.0;
+            for (int i = 0; i < validPts.Count; i++)
+            {
+                samplePt2sWorld.Add(new HeatmapPt2(validPts[i].X, validPts[i].Y));
+                sumX += validPts[i].X;
+                sumY += validPts[i].Y;
+            }
+            double originX = sumX / validPts.Count;
+            double originY = sumY / validPts.Count;
+
+            double gridAngleRad = 0.0;
+            string alignDesc;
+            if (rawAxis != null && TryParseGridAxisAngle(rawAxis, out double explicitAngleRad))
+            {
+                gridAngleRad = explicitAngleRad;
+                alignDesc = $"Eixo Explícito ({gridAngleRad * (180.0 / Math.PI):F1}°)";
+            }
+            else if (AlignMode == HeatmapAlignMode.Auto)
+            {
+                gridAngleRad = SpatialHeatmapMask.DetectDominantAxisAngle(samplePt2sWorld, explicitBoundaries);
+                double deg = gridAngleRad * (180.0 / Math.PI);
+                alignDesc = Math.Abs(gridAngleRad) > 1e-6
+                    ? $"Automático ({deg:F1}°)"
+                    : "Automático (0.0° · World XY)";
+            }
+            else
+            {
+                gridAngleRad = 0.0;
+                alignDesc = "World XY (0.0°)";
+            }
+
+            var gridFrame = HeatmapGridFrame2D.FromAngle(originX, originY, gridAngleRad);
+            CachedGridAngleDeg = gridFrame.AngleDeg;
+            CachedAlignDescription = alignDesc;
+
+            // Projeta pontos e contornos para o referencial local (U, V) alinhado ao eixo da sala/grade
+            var localSamplePts = new List<HeatmapPt2>(samplePt2sWorld.Count);
+            double minU = double.PositiveInfinity, maxU = double.NegativeInfinity;
+            double minV = double.PositiveInfinity, maxV = double.NegativeInfinity;
+            for (int i = 0; i < samplePt2sWorld.Count; i++)
+            {
+                var lp = gridFrame.ToLocal(samplePt2sWorld[i].X, samplePt2sWorld[i].Y);
+                localSamplePts.Add(lp);
+                if (lp.X < minU) minU = lp.X;
+                if (lp.X > maxU) maxU = lp.X;
+                if (lp.Y < minV) minV = lp.Y;
+                if (lp.Y > maxV) maxV = lp.Y;
+            }
+
+            var localBoundaries = new List<HeatmapBoundaryRegion2D>(explicitBoundaries.Count);
+            for (int i = 0; i < explicitBoundaries.Count; i++)
+            {
+                var reg = explicitBoundaries[i];
+                if (reg == null || !reg.IsValid) continue;
+                var localReg = SpatialHeatmapMask.TransformRegionToLocal(reg, gridFrame);
+                localBoundaries.Add(localReg);
+                if (localReg.MinX < minU) minU = localReg.MinX;
+                if (localReg.MaxX > maxU) maxU = localReg.MaxX;
+                if (localReg.MinY < minV) minV = localReg.MinY;
+                if (localReg.MaxY > maxV) maxV = localReg.MaxY;
+            }
+
+            double du = maxU - minU;
+            double dv = maxV - minV;
+            if (Math.Sqrt(du * du + dv * dv) < 1e-6)
+            {
+                minU -= 1.0; maxU += 1.0;
+                minV -= 1.0; maxV += 1.0;
+            }
+            else
+            {
+                double padFrac = (localBoundaries.Count > 0 || ShapeMode != HeatmapShapeMode.Rectangular) ? 0.01 : 0.04;
+                double inflU = du > 1e-6 ? du * padFrac : 1.0;
+                double inflV = dv > 1e-6 ? dv * padFrac : 1.0;
+                minU -= inflU; maxU += inflU;
+                minV -= inflV; maxV += inflV;
+            }
+
             var bbox = new BoundingBox(validPts);
             if (explicitBoundaries.Count > 0)
             {
@@ -373,28 +462,13 @@ namespace Buraqueira_Tools
                     bbox.Union(new Point3d(reg.MaxX, reg.MaxY, bZ));
                 }
             }
-            if (bbox.Diagonal.Length < 1e-6)
-            {
-                bbox.Inflate(1.0, 1.0, 1.0);
-            }
-            else
-            {
-                double dx = bbox.Max.X - bbox.Min.X;
-                double dy = bbox.Max.Y - bbox.Min.Y;
-                double padFrac = explicitBoundaries.Count > 0 ? 0.015 : 0.04;
-                double inflX = dx > 1e-6 ? dx * padFrac : 1.0;
-                double inflY = dy > 1e-6 ? dy * padFrac : 1.0;
-                bbox.Inflate(inflX, inflY, 0.0);
-            }
+            double baseZ = bbox.IsValid ? (bbox.Min.Z + bbox.Max.Z) * 0.5 : 0.0;
 
-            double minX = bbox.Min.X, maxX = bbox.Max.X;
-            double minY = bbox.Min.Y, maxY = bbox.Max.Y;
-            double baseZ = (bbox.Min.Z + bbox.Max.Z) * 0.5;
-
-            CachedMinX = minX;
-            CachedMaxX = maxX;
-            CachedMinY = minY;
-            CachedMaxY = maxY;
+            // Aspect ratio no Canvas / Exportação usa a extensão real no referencial alinhado (U, V)
+            CachedMinX = minU;
+            CachedMaxX = maxU;
+            CachedMinY = minV;
+            CachedMaxY = maxV;
 
             double dataMin = validVals.Min();
             double dataMax = validVals.Max();
@@ -487,8 +561,8 @@ namespace Buraqueira_Tools
 
             int nx = res;
             int ny = res;
-            double stepX = (maxX - minX) / (nx - 1);
-            double stepY = (maxY - minY) / (ny - 1);
+            double stepU = (maxU - minU) / (nx - 1);
+            double stepV = (maxV - minV) / (ny - 1);
 
             var mesh = new Mesh();
             var outGridPts = new GH_Structure<GH_Point>();
@@ -517,13 +591,10 @@ namespace Buraqueira_Tools
                 }
             }
 
-            // Máscara espacial para formas irregulares (Boundary explícito, Auto côncavo/convexo ou Retangular)
-            var samplePt2s = new List<HeatmapPt2>(validPts.Count);
-            for (int i = 0; i < validPts.Count; i++)
-                samplePt2s.Add(new HeatmapPt2(validPts[i].X, validPts[i].Y));
+            // Máscara espacial no referencial alinhado (U, V) para formas irregulares (Boundary, Auto côncavo/convexo ou Retangular)
             bool[,] validMask = SpatialHeatmapMask.BuildMask(
-                samplePt2s, minX, maxX, minY, maxY, nx, ny,
-                ShapeMode, explicitBoundaries, out string maskDesc);
+                localSamplePts, minU, maxU, minV, maxV, nx, ny,
+                ShapeMode, localBoundaries, out string maskDesc);
             CachedValidMask = validMask;
             CachedMaskDescription = maskDesc;
 
@@ -532,13 +603,16 @@ namespace Buraqueira_Tools
             Has3DSlope = (followSlope && slopeModel != null && slopeModel.HasSlope);
             double[,] gridZMatrix = new double[nx, ny];
 
-            // Interpolação IDW (com coordenadas Z inclinadas para distância 3D exata)
+            // Interpolação IDW (convertendo cada nó local (gu, gv) de volta para World (gx, gy))
             for (int ix = 0; ix < nx; ix++)
             {
-                double gx = minX + ix * stepX;
+                double gu = minU + ix * stepU;
                 for (int iy = 0; iy < ny; iy++)
                 {
-                    double gy = minY + iy * stepY;
+                    double gv = minV + iy * stepV;
+                    HeatmapPt2 wpt = gridFrame.ToWorld(gu, gv);
+                    double gx = wpt.X;
+                    double gy = wpt.Y;
                     double gz = Has3DSlope ? slopeModel.EvaluateZ(gx, gy, power) : baseZ;
                     gridZMatrix[ix, iy] = gz;
 
@@ -594,13 +668,16 @@ namespace Buraqueira_Tools
             for (int ix = 0; ix < nx; ix++)
             {
                 var ghPath = new GH_Path(ix);
-                double gx = minX + ix * stepX;
+                double gu = minU + ix * stepU;
                 for (int iy = 0; iy < ny; iy++)
                 {
                     vertIdx[ix, iy] = -1;
                     if (!validMask[ix, iy]) continue;
 
-                    double gy = minY + iy * stepY;
+                    double gv = minV + iy * stepV;
+                    HeatmapPt2 wpt = gridFrame.ToWorld(gu, gv);
+                    double gx = wpt.X;
+                    double gy = wpt.Y;
                     double gz = gridZMatrix[ix, iy];
                     double v = gridMatrix[ix, iy];
                     double vz = gz;
@@ -712,10 +789,10 @@ namespace Buraqueira_Tools
                 double scaleLo = manualDomain ? userLim.Value.Min : zNormMin;
                 double scaleHi = manualDomain ? userLim.Value.Max : zNormMax;
 
-                double sx0 = _cachedBbox.IsValid ? _cachedBbox.Min.X : minX;
-                double sx1 = _cachedBbox.IsValid ? _cachedBbox.Max.X : maxX;
-                double sy0 = _cachedBbox.IsValid ? _cachedBbox.Min.Y : minY;
-                double sy1 = _cachedBbox.IsValid ? _cachedBbox.Max.Y : maxY;
+                double sx0 = _cachedBbox.IsValid ? _cachedBbox.Min.X : bbox.Min.X;
+                double sx1 = _cachedBbox.IsValid ? _cachedBbox.Max.X : bbox.Max.X;
+                double sy0 = _cachedBbox.IsValid ? _cachedBbox.Min.Y : bbox.Min.Y;
+                double sy1 = _cachedBbox.IsValid ? _cachedBbox.Max.Y : bbox.Max.Y;
                 _zScale = ZScaleBuilder.Build(scaleLo, scaleHi, scaleDivisions, UnitText,
                     zNormMin, offsetA, offsetB, firstValidZ, sx0, sx1, sy0, sy1);
                 if (_zScale == null)
@@ -767,6 +844,7 @@ namespace Buraqueira_Tools
             repBuilder.AppendLine($"       Gradiente Ativo:   {gradientName} ({colorStops.Count} cores de parada)");
             repBuilder.AppendLine($"       Pontos de Amostra: {validPts.Count}");
             repBuilder.AppendLine($"       Forma / Recorte:   {maskDesc}");
+            repBuilder.AppendLine($"       Alinhamento Eixo:  {alignDesc}");
             repBuilder.AppendLine($"       Resolução:         {nx} x {ny} ({mesh.Vertices.Count} vértices, {mesh.Faces.Count} faces)");
             repBuilder.AppendLine($"       IDW Power:         {power:F1}");
             string slopeDesc = "Horizontal Nivelado (Z = " + baseZ.ToString("F2") + ")";
@@ -781,7 +859,7 @@ namespace Buraqueira_Tools
             repBuilder.AppendLine($"  Faixa Real (Dados):  [{dataMin:F4} .. {dataMax:F4}] {UnitText} (Span = {dataMax - dataMin:F4})");
             repBuilder.AppendLine($"  Limites Ativos:      [{activeMin:F4} .. {activeMax:F4}] {UnitText}" + (userLim.HasValue ? " [Definido Manualmente]" : " [Automático]"));
             repBuilder.AppendLine($"  Média Amostral:      {dataAvg:F4} {UnitText}");
-            repBuilder.AppendLine($"  Dimensões Bounding:  ΔX = {maxX - minX:F2}, ΔY = {maxY - minY:F2}");
+            repBuilder.AppendLine($"  Dimensões Grade:     ΔU = {maxU - minU:F2}, ΔV = {maxV - minV:F2}");
             if (isZNormalized)
             {
                 repBuilder.AppendLine($"  Elevação 3D (Z):     Normalizada [ZMin = {zBase:F2}, ZMax = {zBase + zSpan:F2}] m acima da superfície/pontos (Valores mínimos em ZMin e máximos em ZMax)");
@@ -1401,6 +1479,21 @@ namespace Buraqueira_Tools
                 ExpireSolution(true);
             }, true, ShapeMode == HeatmapShapeMode.Rectangular);
 
+            var miAlignGroup = Menu_AppendItem(menu, "Alinhamento do Grid (Eixo)");
+            Menu_AppendItem(miAlignGroup.DropDown, "Automático (Eixo do Grid / Contorno)", (s, e) =>
+            {
+                RecordUndoEvent("Align Auto");
+                AlignMode = HeatmapAlignMode.Auto;
+                ExpireSolution(true);
+            }, true, AlignMode == HeatmapAlignMode.Auto);
+
+            Menu_AppendItem(miAlignGroup.DropDown, "World XY (0° Fixo)", (s, e) =>
+            {
+                RecordUndoEvent("Align WorldXY");
+                AlignMode = HeatmapAlignMode.WorldXY;
+                ExpireSolution(true);
+            }, true, AlignMode == HeatmapAlignMode.WorldXY);
+
             Menu_AppendSeparator(menu);
 
             var miModeGroup = Menu_AppendItem(menu, "Modo de Visualização do Heatmap");
@@ -1444,6 +1537,7 @@ namespace Buraqueira_Tools
             writer.SetBoolean("ShowScaleTitle", ShowScaleTitle);
             writer.SetInt32("DisplayMode", (int)DisplayMode);
             writer.SetInt32("ShapeMode", (int)ShapeMode);
+            writer.SetInt32("AlignMode", (int)AlignMode);
             writer.SetDouble("TargetTolerance", TargetTolerance);
             writer.SetDrawingColor("TargetMaskColor", TargetMaskColor);
             return base.Write(writer);
@@ -1465,11 +1559,114 @@ namespace Buraqueira_Tools
                 DisplayMode = (HeatmapDisplayMode)reader.GetInt32("DisplayMode");
             if (reader.ItemExists("ShapeMode"))
                 ShapeMode = (HeatmapShapeMode)reader.GetInt32("ShapeMode");
+            if (reader.ItemExists("AlignMode"))
+                AlignMode = (HeatmapAlignMode)reader.GetInt32("AlignMode");
             if (reader.ItemExists("TargetTolerance"))
                 TargetTolerance = reader.GetDouble("TargetTolerance");
             if (reader.ItemExists("TargetMaskColor"))
                 TargetMaskColor = reader.GetDrawingColor("TargetMaskColor");
             return base.Read(reader);
+        }
+
+        /// <summary>
+        /// Interpreta a entrada opcional "Grid Plane / Axis" (Plane, Vector3d, Line, Curve ou ângulo em graus)
+        /// e retorna o ângulo do eixo U no plano XY (em radianos).
+        /// </summary>
+        public static bool TryParseGridAxisAngle(object raw, out double angleRad)
+        {
+            angleRad = 0.0;
+            if (raw == null) return false;
+
+            object unwrapped = raw;
+            if (raw is IGH_Goo goo)
+            {
+                if (goo.CastTo(out Plane pl) && pl.IsValid)
+                {
+                    if (Math.Sqrt(pl.XAxis.X * pl.XAxis.X + pl.XAxis.Y * pl.XAxis.Y) > 1e-6)
+                    {
+                        angleRad = Math.Atan2(pl.XAxis.Y, pl.XAxis.X);
+                        return true;
+                    }
+                }
+                if (goo.CastTo(out Vector3d vec) && vec.IsValid)
+                {
+                    if (Math.Sqrt(vec.X * vec.X + vec.Y * vec.Y) > 1e-6)
+                    {
+                        angleRad = Math.Atan2(vec.Y, vec.X);
+                        return true;
+                    }
+                }
+                if (goo.CastTo(out Line ln) && ln.IsValid)
+                {
+                    Vector3d dir = ln.Direction;
+                    if (Math.Sqrt(dir.X * dir.X + dir.Y * dir.Y) > 1e-6)
+                    {
+                        angleRad = Math.Atan2(dir.Y, dir.X);
+                        return true;
+                    }
+                }
+                if (goo.CastTo(out Curve crv) && crv != null && crv.IsValid)
+                {
+                    Vector3d dir = crv.PointAtEnd - crv.PointAtStart;
+                    if (Math.Sqrt(dir.X * dir.X + dir.Y * dir.Y) <= 1e-6)
+                        dir = crv.TangentAtStart;
+                    if (Math.Sqrt(dir.X * dir.X + dir.Y * dir.Y) > 1e-6)
+                    {
+                        angleRad = Math.Atan2(dir.Y, dir.X);
+                        return true;
+                    }
+                }
+                if (goo.CastTo(out double degNum) && !double.IsNaN(degNum) && !double.IsInfinity(degNum))
+                {
+                    angleRad = degNum * (Math.PI / 180.0);
+                    return true;
+                }
+                unwrapped = goo.ScriptVariable();
+            }
+
+            if (unwrapped is Plane rawPl && rawPl.IsValid && Math.Sqrt(rawPl.XAxis.X * rawPl.XAxis.X + rawPl.XAxis.Y * rawPl.XAxis.Y) > 1e-6)
+            {
+                angleRad = Math.Atan2(rawPl.XAxis.Y, rawPl.XAxis.X);
+                return true;
+            }
+            if (unwrapped is Vector3d rawVec && rawVec.IsValid && Math.Sqrt(rawVec.X * rawVec.X + rawVec.Y * rawVec.Y) > 1e-6)
+            {
+                angleRad = Math.Atan2(rawVec.Y, rawVec.X);
+                return true;
+            }
+            if (unwrapped is Line rawLn && rawLn.IsValid)
+            {
+                Vector3d dir = rawLn.Direction;
+                if (Math.Sqrt(dir.X * dir.X + dir.Y * dir.Y) > 1e-6)
+                {
+                    angleRad = Math.Atan2(dir.Y, dir.X);
+                    return true;
+                }
+            }
+            if (unwrapped is double dVal && !double.IsNaN(dVal) && !double.IsInfinity(dVal))
+            {
+                angleRad = dVal * (Math.PI / 180.0);
+                return true;
+            }
+            if (unwrapped is int iVal)
+            {
+                angleRad = iVal * (Math.PI / 180.0);
+                return true;
+            }
+
+            string txt = (unwrapped?.ToString() ?? raw.ToString() ?? "").Trim();
+            if (!string.IsNullOrEmpty(txt))
+            {
+                txt = txt.Replace("°", "").Replace("deg", "").Replace("DEG", "").Replace(",", ".").Trim();
+                if (double.TryParse(txt, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedDeg) &&
+                    !double.IsNaN(parsedDeg) && !double.IsInfinity(parsedDeg))
+                {
+                    angleRad = parsedDeg * (Math.PI / 180.0);
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public static bool TryParseZElevation(object raw, double defaultScale, bool defaultNormalize,
