@@ -2446,18 +2446,31 @@ namespace Buraqueira_Tools
 
         private Bitmap RenderCanvasHeatmap(double[,] grid, double[,] devs, bool[,] validMask, int nx, int ny, double minVal, double valSpan, double maxDev, List<Color> stops, bool hasTarget)
         {
-            int w = 500;
-            int h = 350;
+            double dx = CachedMaxX - CachedMinX;
+            double dy = CachedMaxY - CachedMinY;
+            double aspect = (dx > 1e-6 && dy > 1e-6) ? (dx / dy) : 1.0;
+            aspect = Math.Max(0.15, Math.Min(6.5, aspect));
+
+            const int maxSide = 560;
+            int w, h;
+            if (aspect >= 1.0)
+            {
+                w = maxSide;
+                h = Math.Max(48, (int)Math.Round(maxSide / aspect));
+            }
+            else
+            {
+                h = maxSide;
+                w = Math.Max(48, (int)Math.Round(maxSide * aspect));
+            }
+
             var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-
-                using (var bg = new SolidBrush(Color.FromArgb(20, 23, 29)))
-                {
-                    g.FillRectangle(bg, 0, 0, w, h);
-                }
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.Clear(Color.Transparent);
 
                 // Renderizar grade interpolada contínua suave via bicúbico (com recorte transparente fora da forma!)
                 using (var rawGridBmp = new Bitmap(nx, ny, PixelFormat.Format32bppArgb))
@@ -2484,8 +2497,11 @@ namespace Buraqueira_Tools
                         }
                     }
 
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(rawGridBmp, 0, 0, w, h);
+                    using (var wrapAttrs = new ImageAttributes())
+                    {
+                        wrapAttrs.SetWrapMode(WrapMode.TileFlipXY);
+                        g.DrawImage(rawGridBmp, new Rectangle(0, 0, w, h), 0, 0, nx, ny, GraphicsUnit.Pixel, wrapAttrs);
+                    }
                 }
             }
             return bmp;
@@ -3040,7 +3056,34 @@ namespace Buraqueira_Tools
 
                 if (comp.CanvasHeatmapBmp != null)
                 {
-                    graphics.DrawImage(comp.CanvasHeatmapBmp, plotRect);
+                    // Preserva a proporção real (ΔU : ΔV) da malha do Rhino dentro do painel do Grasshopper
+                    RectangleF innerPlot = new RectangleF(
+                        plotRect.X + 4f,
+                        plotRect.Y + 4f,
+                        Math.Max(10f, plotRect.Width - 8f),
+                        Math.Max(10f, plotRect.Height - 8f));
+                    double dx = comp.CachedMaxX - comp.CachedMinX;
+                    double dy = comp.CachedMaxY - comp.CachedMinY;
+                    float targetAspect = (dx > 1e-6 && dy > 1e-6)
+                        ? (float)(dx / dy)
+                        : ((float)comp.CanvasHeatmapBmp.Width / Math.Max(1, comp.CanvasHeatmapBmp.Height));
+                    float drawW = innerPlot.Width;
+                    float drawH = drawW / targetAspect;
+                    if (drawH > innerPlot.Height)
+                    {
+                        drawH = innerPlot.Height;
+                        drawW = drawH * targetAspect;
+                    }
+                    RectangleF drawRect = new RectangleF(
+                        innerPlot.X + (innerPlot.Width - drawW) * 0.5f,
+                        innerPlot.Y + (innerPlot.Height - drawH) * 0.5f,
+                        drawW,
+                        drawH);
+
+                    var prevInterp = graphics.InterpolationMode;
+                    graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    graphics.DrawImage(comp.CanvasHeatmapBmp, drawRect);
+                    graphics.InterpolationMode = prevInterp;
 
                     using (var border = new Pen(Color.FromArgb(60, 70, 85), 1.2f))
                     {
