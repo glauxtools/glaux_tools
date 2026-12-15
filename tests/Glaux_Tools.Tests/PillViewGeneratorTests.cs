@@ -74,5 +74,56 @@ namespace Glaux_Tools.Tests
                 }
             }
         }
+
+        [Fact]
+        public void DetectDominantAxisAngleFromSegments_RotatedBuilding_AlignsIsometricAndOrthogonalCameras()
+        {
+            double trueAngleDeg = 11.5;
+            double trueAngleRad = trueAngleDeg * Math.PI / 180.0;
+            double c = Math.Cos(trueAngleRad), s = Math.Sin(trueAngleRad);
+
+            // Arestas horizontais de um volume em L rotacionado em +11.5°
+            var localEdges = new (double dx, double dy)[]
+            {
+                (20, 0), (0, 12), (-20, 0), (0, -7), (12, 0), (0, -5)
+            };
+            var worldEdges = new System.Collections.Generic.List<(double dx, double dy)>();
+            foreach (var e in localEdges)
+            {
+                worldEdges.Add((e.dx * c - e.dy * s, e.dx * s + e.dy * c));
+            }
+
+            double detectedRad = PillViewCameraMath.DetectDominantAxisAngleFromSegments(worldEdges);
+            double detectedDeg = detectedRad * 180.0 / Math.PI;
+            Assert.InRange(Math.Abs(detectedDeg - trueAngleDeg), 0.0, 0.1);
+
+            // Verifica que uF, uR e a isométrica NE ficam exatamente alinhados às paredes rotacionadas
+            Vector3d uF = PillViewCameraMath.FrontVectorFromAxisAngle(detectedRad);
+            Vector3d uZ = new Vector3d(0, 0, 1);
+            Vector3d uR = Norm(Cross(uF, uZ));
+            Vector3d wallX = new Vector3d(c, s, 0);
+            Vector3d wallY = new Vector3d(-s, c, 0);
+
+            Assert.True(Dot(uR, wallX) > 0.9999, "Eixo Right (uR) da câmera deve alinhar ao eixo X da parede rotacionada");
+            Assert.True(Dot(uF, wallY) > 0.9999, "Eixo Front (uF) da câmera deve alinhar ao eixo Y da parede rotacionada");
+
+            // Isométrica NE: exatamente 45° entre uR e uF, com elevação 35.264° (sin = 1/√3)
+            Vector3d isoNE = Norm(uR + uF + uZ);
+            double elevDeg = Math.Asin(isoNE.Z) * 180.0 / Math.PI;
+            Assert.InRange(Math.Abs(elevDeg - 35.264), 0.0, 0.05);
+            Assert.InRange(Math.Abs(Dot(isoNE, uR) - Dot(isoNE, uF)), 0.0, 1e-6);
+        }
+
+        [Fact]
+        public void DetectDominantAxisAngleFromSegments_AxisAligned_SnapsToWorldXY()
+        {
+            var edges = new (double dx, double dy)[] { (10, 0), (0, 6), (-10, 0), (0, -6) };
+            double rad = PillViewCameraMath.DetectDominantAxisAngleFromSegments(edges);
+            Assert.Equal(0.0, rad);
+
+            Vector3d uF = PillViewCameraMath.FrontVectorFromAxisAngle(rad);
+            Assert.InRange(Math.Abs(uF.X), 0.0, 1e-12);
+            Assert.InRange(Math.Abs(uF.Y - 1.0), 0.0, 1e-12);
+        }
     }
 }

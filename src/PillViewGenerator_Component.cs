@@ -37,12 +37,14 @@ namespace Buraqueira_Tools
         public bool AutoSaveNamedViews = false;
         public string TargetViewportName = "Perspective";
         public string ProjectionMode = "Auto"; // "Auto", "Parallel", "Perspective"
+        public bool AutoAlignToGeometry = true;
 
         // Cache das Vistas Calculadas
         public List<ViewDefinition> GeneratedViews { get; private set; } = new List<ViewDefinition>();
         public ViewDefinition ActiveViewDef { get; private set; } = null;
         public BoundingBox CurrentBBox { get; private set; } = BoundingBox.Unset;
         public Vector3d CurrentModelDirection { get; private set; } = Vector3d.YAxis;
+        public string CurrentAlignSource { get; private set; } = "World XY (0.0°)";
         public Color CategoryColor => Color.FromArgb(14, 165, 233); // Cyan Elétrico Glaux Visual
 
         // Triggers de Ação Manual
@@ -130,6 +132,12 @@ namespace Buraqueira_Tools
                 GH_ParamAccess.item,
                 "Auto");
 
+            // Acrescentada por último (índice 10) para preservar fios de arquivos .gh existentes
+            pManager.AddGenericParameter(
+                "Axis / Plane", "Axis",
+                "Plano, Box orientado, Vetor, Linha, Curva ou Ângulo (em graus) opcional para alinhar as câmeras (isométricas, fachadas e planta) ao eixo real do objeto.\nSe omitido e 'Dir' também não estiver conectado, o modo Automático detecta o ângulo principal do Box ou da geometria conectada.",
+                GH_ParamAccess.item);
+
             pManager[0].Optional = false;
             pManager[1].Optional = true;
             pManager[2].Optional = true;
@@ -140,6 +148,7 @@ namespace Buraqueira_Tools
             pManager[7].Optional = true;
             pManager[8].Optional = true;
             pManager[9].Optional = true;
+            pManager[10].Optional = true;
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -252,11 +261,40 @@ namespace Buraqueira_Tools
             }
             CurrentBBox = totalBbox;
 
-            // 2. Vetor de Orientação do Modelo (Frente)
+            // 2. Orientação do Modelo (Frente) — Prioridade: Axis (10) -> Dir conectado (1) -> Auto-Detecção (Box/Geometria) -> World XY
             Vector3d inDir = Vector3d.YAxis;
-            DA.GetData(1, ref inDir);
-            if (!inDir.IsValid || inDir.Length < 1e-6) inDir = Vector3d.YAxis;
+            string alignSource = "World XY (0.0°)";
+
+            object rawAxis = null;
+            bool hasExplicitAxis = Params.Input.Count > 10 && DA.GetData(10, ref rawAxis) && rawAxis != null;
+            bool hasExplicitDir = Params.Input.Count > 1 && Params.Input[1].SourceCount > 0;
+
+            if (hasExplicitAxis && TryParseAxisDirection(rawAxis, out Vector3d axisFront, out double axisDeg))
+            {
+                inDir = axisFront;
+                alignSource = $"Eixo Explícito ({axisDeg:F1}°)";
+            }
+            else if (hasExplicitDir)
+            {
+                DA.GetData(1, ref inDir);
+                if (!inDir.IsValid || inDir.Length < 1e-6) inDir = Vector3d.YAxis;
+                double dirDeg = Math.Atan2(-inDir.X, inDir.Y) * (180.0 / Math.PI);
+                alignSource = $"Direção Manual ({dirDeg:F1}°)";
+            }
+            else if (AutoAlignToGeometry && TryDetectGeometryAxis(geomList, out Vector3d autoFront, out string autoDesc))
+            {
+                inDir = autoFront;
+                alignSource = autoDesc;
+            }
+            else
+            {
+                DA.GetData(1, ref inDir);
+                if (!inDir.IsValid || inDir.Length < 1e-6) inDir = Vector3d.YAxis;
+                alignSource = "World XY (0.0°)";
+            }
+
             CurrentModelDirection = inDir;
+            CurrentAlignSource = alignSource;
 
             // 3. Lista de Seleção de Vistas
             var inViews = new List<string>();
@@ -413,6 +451,231 @@ namespace Buraqueira_Tools
             DA.SetData(7, Point3d.Unset);
             DA.SetDataList(8, new List<Plane>());
             DA.SetData(9, "Sem dados.");
+        }
+
+        // ==========================================
+        // DETECÇÃO E PARSE DE EIXO / ÂNGULO DO OBJETO
+        // ==========================================
+        private static bool TryParseAxisDirection(object raw, out Vector3d frontDir, out double angleDeg)
+        {
+            frontDir = Vector3d.YAxis;
+            angleDeg = 0.0;
+            if (raw == null) return false;
+
+            object unwrapped = raw;
+            if (raw is IGH_Goo goo)
+            {
+                if (goo.CastTo(out Box bx) && bx.IsValid && bx.Plane.IsValid)
+                {
+                    return TryFrontFromPlane(bx.Plane, out frontDir, out angleDeg);
+                }
+                if (goo.CastTo(out Plane pl) && pl.IsValid)
+                {
+                    return TryFrontFromPlane(pl, out frontDir, out angleDeg);
+                }
+                if (goo.CastTo(out Vector3d vec) && vec.IsValid)
+                {
+                    return TryFrontFromHorizontalAxis(vec.X, vec.Y, out frontDir, out angleDeg);
+                }
+                if (goo.CastTo(out Line ln) && ln.IsValid)
+                {
+                    var d = ln.Direction;
+                    return TryFrontFromHorizontalAxis(d.X, d.Y, out frontDir, out angleDeg);
+                }
+                if (goo.CastTo(out Curve crv) && crv != null && crv.IsValid)
+                {
+                    var d = crv.PointAtEnd - crv.PointAtStart;
+                    if (Math.Sqrt(d.X * d.X + d.Y * d.Y) <= 1e-6) d = crv.TangentAtStart;
+                    return TryFrontFromHorizontalAxis(d.X, d.Y, out frontDir, out angleDeg);
+                }
+                if (goo.CastTo(out double degNum) && !double.IsNaN(degNum) && !double.IsInfinity(degNum))
+                {
+                    angleDeg = degNum;
+                    frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(degNum * (Math.PI / 180.0));
+                    return true;
+                }
+                unwrapped = goo.ScriptVariable();
+            }
+
+            if (unwrapped is Box rawBox && rawBox.IsValid && rawBox.Plane.IsValid)
+                return TryFrontFromPlane(rawBox.Plane, out frontDir, out angleDeg);
+            if (unwrapped is Plane rawPl && rawPl.IsValid)
+                return TryFrontFromPlane(rawPl, out frontDir, out angleDeg);
+            if (unwrapped is Vector3d rawVec && rawVec.IsValid)
+                return TryFrontFromHorizontalAxis(rawVec.X, rawVec.Y, out frontDir, out angleDeg);
+            if (unwrapped is Line rawLn && rawLn.IsValid)
+                return TryFrontFromHorizontalAxis(rawLn.Direction.X, rawLn.Direction.Y, out frontDir, out angleDeg);
+            if (unwrapped is double dVal && !double.IsNaN(dVal) && !double.IsInfinity(dVal))
+            {
+                angleDeg = dVal;
+                frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(dVal * (Math.PI / 180.0));
+                return true;
+            }
+            if (unwrapped is int iVal)
+            {
+                angleDeg = iVal;
+                frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(iVal * (Math.PI / 180.0));
+                return true;
+            }
+
+            string txt = (unwrapped?.ToString() ?? raw.ToString() ?? "").Trim();
+            if (!string.IsNullOrEmpty(txt))
+            {
+                txt = txt.Replace("°", "").Replace("deg", "").Replace("DEG", "").Replace(",", ".").Trim();
+                if (double.TryParse(txt, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedDeg) &&
+                    !double.IsNaN(parsedDeg) && !double.IsInfinity(parsedDeg))
+                {
+                    angleDeg = parsedDeg;
+                    frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(parsedDeg * (Math.PI / 180.0));
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryFrontFromPlane(Plane pl, out Vector3d frontDir, out double angleDeg)
+        {
+            return TryFrontFromHorizontalAxis(pl.XAxis.X, pl.XAxis.Y, out frontDir, out angleDeg);
+        }
+
+        private static bool TryFrontFromHorizontalAxis(double ax, double ay, out Vector3d frontDir, out double angleDeg)
+        {
+            double len = Math.Sqrt(ax * ax + ay * ay);
+            if (len < 1e-6)
+            {
+                frontDir = Vector3d.YAxis;
+                angleDeg = 0.0;
+                return false;
+            }
+            double rad = Math.Atan2(ay, ax);
+            angleDeg = rad * (180.0 / Math.PI);
+            frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(rad);
+            return true;
+        }
+
+        private static bool TryDetectGeometryAxis(List<object> geomList, out Vector3d frontDir, out string desc)
+        {
+            frontDir = Vector3d.YAxis;
+            desc = "World XY (0.0°)";
+            if (geomList == null || geomList.Count == 0) return false;
+
+            const double snapZeroDeg = 0.25;
+
+            // 1. Prioridade: Box orientado (GH_Box / Box) com plano rotacionado
+            foreach (var item in geomList)
+            {
+                Box bx = Box.Unset;
+                if (item is GH_Box ghb && ghb.Value.IsValid) bx = ghb.Value;
+                else if (item is Box rawBx && rawBx.IsValid) bx = rawBx;
+
+                if (bx.IsValid && bx.Plane.IsValid)
+                {
+                    double ax = bx.Plane.XAxis.X, ay = bx.Plane.XAxis.Y;
+                    if (Math.Sqrt(ax * ax + ay * ay) > 1e-6)
+                    {
+                        double rad = Math.Atan2(ay, ax);
+                        double deg = rad * (180.0 / Math.PI);
+                        if (Math.Abs(deg) >= snapZeroDeg)
+                        {
+                            frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(rad);
+                            desc = $"Box Orientado ({deg:F1}°)";
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 2. Extrai arestas horizontais de Breps, Meshes, Curves e Surfaces (ou pontos como fallback)
+            var segments = new List<(double dx, double dy)>();
+            var pts2d = new List<HeatmapPt2>();
+
+            void AddCurveSegments(Curve crv)
+            {
+                if (crv == null || !crv.IsValid) return;
+                if (crv.TryGetPolyline(out Polyline pl) && pl != null && pl.Count >= 2)
+                {
+                    for (int i = 0; i < pl.Count - 1; i++)
+                        segments.Add((pl[i + 1].X - pl[i].X, pl[i + 1].Y - pl[i].Y));
+                    return;
+                }
+                if (crv.IsLinear())
+                {
+                    var p0 = crv.PointAtStart;
+                    var p1 = crv.PointAtEnd;
+                    segments.Add((p1.X - p0.X, p1.Y - p0.Y));
+                    return;
+                }
+                var pStart = crv.PointAtStart;
+                var pEnd = crv.PointAtEnd;
+                double dSq = (pEnd.X - pStart.X) * (pEnd.X - pStart.X) + (pEnd.Y - pStart.Y) * (pEnd.Y - pStart.Y);
+                if (dSq > 1e-8)
+                    segments.Add((pEnd.X - pStart.X, pEnd.Y - pStart.Y));
+            }
+
+            void AddBrepSegments(Brep brep)
+            {
+                if (brep == null || !brep.IsValid || brep.Edges == null) return;
+                int n = brep.Edges.Count;
+                int step = n > 2000 ? Math.Max(1, n / 2000) : 1;
+                for (int i = 0; i < n; i += step)
+                    AddCurveSegments(brep.Edges[i]);
+            }
+
+            void AddMeshSegments(Mesh mesh)
+            {
+                if (mesh == null || !mesh.IsValid) return;
+                var te = mesh.TopologyEdges;
+                if (te != null && te.Count > 0)
+                {
+                    int n = te.Count;
+                    int step = n > 3000 ? Math.Max(1, n / 3000) : 1;
+                    for (int i = 0; i < n; i += step)
+                    {
+                        var ln = te.EdgeLine(i);
+                        segments.Add((ln.ToX - ln.FromX, ln.ToY - ln.FromY));
+                    }
+                }
+            }
+
+            foreach (var item in geomList)
+            {
+                if (item == null) continue;
+                object geomObj = item;
+                if (item is IGH_Goo goo)
+                {
+                    if (goo is GH_Brep gb && gb.Value != null) { AddBrepSegments(gb.Value); continue; }
+                    if (goo is GH_Mesh gm && gm.Value != null) { AddMeshSegments(gm.Value); continue; }
+                    if (goo is GH_Curve gc && gc.Value != null) { AddCurveSegments(gc.Value); continue; }
+                    if (goo is GH_Surface gs && gs.Value != null) { AddBrepSegments(gs.Value); continue; }
+                    if (goo is GH_Point gp && gp.Value.IsValid) { pts2d.Add(new HeatmapPt2(gp.Value.X, gp.Value.Y)); continue; }
+                    geomObj = goo.ScriptVariable();
+                }
+
+                if (geomObj is Brep b) AddBrepSegments(b);
+                else if (geomObj is Mesh m) AddMeshSegments(m);
+                else if (geomObj is Curve c) AddCurveSegments(c);
+                else if (geomObj is Extrusion ext) AddBrepSegments(ext.ToBrep());
+                else if (geomObj is Surface srf) AddBrepSegments(srf.ToBrep());
+                else if (geomObj is Point3d pt && pt.IsValid) pts2d.Add(new HeatmapPt2(pt.X, pt.Y));
+            }
+
+            double detectedRad = 0.0;
+            if (segments.Count >= 2)
+            {
+                detectedRad = PillViewCameraMath.DetectDominantAxisAngleFromSegments(segments);
+            }
+            else if (pts2d.Count >= 4)
+            {
+                detectedRad = SpatialHeatmapMask.DetectDominantAxisAngle(pts2d);
+            }
+
+            double detectedDeg = detectedRad * (180.0 / Math.PI);
+            frontDir = PillViewCameraMath.FrontVectorFromAxisAngle(detectedRad);
+            desc = Math.Abs(detectedRad) > 1e-6
+                ? $"Auto-Detectado ({detectedDeg:F1}°)"
+                : "Auto-Detectado (0.0° · World XY)";
+            return true;
         }
 
         // ==========================================
@@ -760,7 +1023,7 @@ namespace Buraqueira_Tools
             sb.AppendLine($"• Título Ativo:  {active.EditorialTitle}");
             sb.AppendLine($"• Bounding Box:  Min({bbox.Min.X:F1}, {bbox.Min.Y:F1}, {bbox.Min.Z:F1}) -> Max({bbox.Max.X:F1}, {bbox.Max.Y:F1}, {bbox.Max.Z:F1})");
             sb.AppendLine($"• Diagonal:      {bbox.Diagonal.Length:F2} m  |  Centro: ({bbox.Center.X:F2}, {bbox.Center.Y:F2}, {bbox.Center.Z:F2})");
-            sb.AppendLine($"• Orientação:    ({dir.X:F2}, {dir.Y:F2}, {dir.Z:F2})");
+            sb.AppendLine($"• Orientação:    ({dir.X:F2}, {dir.Y:F2}, {dir.Z:F2})  [{CurrentAlignSource}]");
             sb.AppendLine($"• Total Vistas:  {views.Count}");
             sb.AppendLine();
             sb.AppendLine("────────────────────────────────────────────────────────────────────────────");
@@ -824,6 +1087,7 @@ namespace Buraqueira_Tools
             writer.SetBoolean("AutoSaveNamedViews", AutoSaveNamedViews);
             writer.SetString("TargetViewportName", TargetViewportName);
             writer.SetString("ProjectionMode", ProjectionMode);
+            writer.SetBoolean("AutoAlignToGeometry", AutoAlignToGeometry);
             return base.Write(writer);
         }
 
@@ -836,6 +1100,7 @@ namespace Buraqueira_Tools
             if (reader.ItemExists("AutoSaveNamedViews")) AutoSaveNamedViews = reader.GetBoolean("AutoSaveNamedViews");
             if (reader.ItemExists("TargetViewportName")) TargetViewportName = reader.GetString("TargetViewportName");
             if (reader.ItemExists("ProjectionMode")) ProjectionMode = reader.GetString("ProjectionMode");
+            if (reader.ItemExists("AutoAlignToGeometry")) AutoAlignToGeometry = reader.GetBoolean("AutoAlignToGeometry");
             return base.Read(reader);
         }
 
@@ -866,6 +1131,14 @@ namespace Buraqueira_Tools
                 ExpireSolution(true);
             });
             mSave.Checked = AutoSaveNamedViews;
+
+            var mAlign = Menu_AppendItem(menu, "Auto-Alinhar ao Ângulo do Objeto", (s, e) =>
+            {
+                RecordUndoEvent("Toggle AutoAlignToGeometry");
+                AutoAlignToGeometry = !AutoAlignToGeometry;
+                ExpireSolution(true);
+            });
+            mAlign.Checked = AutoAlignToGeometry;
 
             Menu_AppendSeparator(menu);
 
@@ -1195,6 +1468,50 @@ namespace Buraqueira_Tools
                 if (TryNormalize(Cross(tNorm, refAxis), out Vector3d orthUnit)) return orthUnit;
             }
             return new Vector3d(1, 0, 0);
+        }
+
+        /// <summary>
+        /// Detecta o ângulo dominante (em radianos, no intervalo (-45°, +45°]) a partir de segmentos 2D horizontais
+        /// das arestas de uma geometria (Brep, Mesh, Curve, Box), usando média circular de simetria quádrupla (4θ)
+        /// ponderada pelo comprimento horizontal.
+        /// </summary>
+        public static double DetectDominantAxisAngleFromSegments(IReadOnlyList<(double dx, double dy)> segments)
+        {
+            if (segments == null || segments.Count == 0) return 0.0;
+
+            const double minCoherence = 0.25;
+            const double snapZeroRad = 0.25 * Math.PI / 180.0;
+
+            double sumCos = 0.0, sumSin = 0.0, weightSum = 0.0;
+            for (int i = 0; i < segments.Count; i++)
+            {
+                double dx = segments[i].dx;
+                double dy = segments[i].dy;
+                if (double.IsNaN(dx) || double.IsNaN(dy) || double.IsInfinity(dx) || double.IsInfinity(dy))
+                    continue;
+                double len = Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-6) continue;
+                double ang = Math.Atan2(dy, dx);
+                sumCos += len * Math.Cos(4.0 * ang);
+                sumSin += len * Math.Sin(4.0 * ang);
+                weightSum += len;
+            }
+
+            if (weightSum <= 1e-6) return 0.0;
+            double coherence = Math.Sqrt(sumCos * sumCos + sumSin * sumSin) / weightSum;
+            if (coherence < minCoherence) return 0.0;
+
+            double theta = 0.25 * Math.Atan2(sumSin, sumCos);
+            return Math.Abs(theta) < snapZeroRad ? 0.0 : theta;
+        }
+
+        /// <summary>
+        /// Converte o ângulo horizontal do eixo principal do objeto (0° = World X) para o vetor Frente (uF)
+        /// correspondente (para 0°, uF = +Y e uR = Cross(uF, Z) = +X).
+        /// </summary>
+        public static Vector3d FrontVectorFromAxisAngle(double angleRad)
+        {
+            return new Vector3d(-Math.Sin(angleRad), Math.Cos(angleRad), 0.0);
         }
     }
 }
