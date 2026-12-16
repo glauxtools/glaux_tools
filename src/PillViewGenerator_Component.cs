@@ -104,7 +104,7 @@ namespace Buraqueira_Tools
 
             pManager.AddNumberParameter(
                 "Padding", "Pad",
-                "Fator de margem/espaçamento ao redor do Bounding Box para enquadramento perfeito sem cortes (ex.: 1.15 = 15% de margem extra). Padrão: 1.15.",
+                "Fator de enquadramento ao redor do Bounding Box (ex.: 1.15 = 15% de margem extra; valores entre 0.1 e 0.99 aproximam o zoom da câmera sobre o centro). Padrão: 1.15.",
                 GH_ParamAccess.item,
                 1.15);
 
@@ -138,6 +138,17 @@ namespace Buraqueira_Tools
                 "Plano, Box orientado, Vetor, Linha, Curva ou Ângulo (em graus) opcional para alinhar as câmeras (isométricas, fachadas e planta) ao eixo real do objeto.\nSe omitido e 'Dir' também não estiver conectado, o modo Automático detecta o ângulo principal do Box ou da geometria conectada.",
                 GH_ParamAccess.item);
 
+            // Índice 11: Cortes 3D vinculados a cada vista (planta Z, corte lateral/longitudinal, linha ou qualquer Plane 3D)
+            pManager.AddGenericParameter(
+                "Cut Planes / Z", "Cut",
+                "Corte opcional vinculado a cada vista (lista 1-a-1 com Views ou 1 corte para todas).\n" +
+                "Aceita:\n" +
+                "• Qualquer Plane 3D (planta, corte lateral, longitudinal ou inclinado em qualquer ângulo);\n" +
+                "• Line / Curve (gera corte vertical ao longo da linha);\n" +
+                "• Número Z (ex.: 1.5, 4.8, 8.1 para planta de cada pavimento);\n" +
+                "• Texto: 'none' / '-' (sem corte), 'Z=1.5', 'X=5.0', 'Y=3.0', 'Slice=0.5' (corte perpendicular à câmera no meio do modelo) ou 'Angle=45' (corte vertical rotacionado).",
+                GH_ParamAccess.list);
+
             pManager[0].Optional = false;
             pManager[1].Optional = true;
             pManager[2].Optional = true;
@@ -149,6 +160,7 @@ namespace Buraqueira_Tools
             pManager[8].Optional = true;
             pManager[9].Optional = true;
             pManager[10].Optional = true;
+            pManager[11].Optional = true;
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -202,6 +214,27 @@ namespace Buraqueira_Tools
                 "Data", "D",
                 "Relatório analítico em texto com a tabela de todas as vistas geradas, coordenadas de câmera, vetores de mira e ângulos.",
                 GH_ParamAccess.item);
+
+            // Índice 10: Plano de corte ativo vinculado à vista atual (pronto para ligar no Pill Outline -> Cut)
+            pManager.AddPlaneParameter(
+                "Active Cut Plane", "CutPl",
+                "Plano de corte 3D ativo da vista selecionada (ou Unset quando a vista não tem corte). Conecte em 'Cut Plane (Cut)' do Pill Outline para gerar o pochê preto automaticamente.",
+                GH_ParamAccess.item);
+
+            // Oculta por padrão os planos/pontos auxiliares no viewport do Rhino para não poluir plantas e capturas
+            if (pManager[6] is IGH_PreviewObject pCam) pCam.Hidden = true;
+            if (pManager[7] is IGH_PreviewObject pTgt) pTgt.Hidden = true;
+            if (pManager[8] is IGH_PreviewObject pPln) pPln.Hidden = true;
+            if (pManager[10] is IGH_PreviewObject pCut) pCut.Hidden = true;
+        }
+
+        public bool ShowPreviewGuides { get; set; } = false;
+        public bool ShowCutWidgetInRhino { get; set; } = false;
+
+        public override void DrawViewportWires(IGH_PreviewArgs args)
+        {
+            if (!ShowPreviewGuides) return;
+            base.DrawViewportWires(args);
         }
 
         protected override void SolveInstance(IGH_DataAccess DA)
@@ -318,9 +351,9 @@ namespace Buraqueira_Tools
             }
             string cleanPrefix = SanitizeFileName(PresetPrefix);
 
-            // 6. Padding / Margem
+            // 6. Padding / Margem (aceita 0.1..0.99 para dar mais zoom e >= 1.0 para adicionar margem)
             double inPadding = PresetPadding;
-            if (DA.GetData(5, ref inPadding) && inPadding >= 1.0)
+            if (DA.GetData(5, ref inPadding) && !double.IsNaN(inPadding) && !double.IsInfinity(inPadding) && inPadding >= 0.1)
             {
                 PresetPadding = inPadding;
             }
@@ -374,7 +407,8 @@ namespace Buraqueira_Tools
             ActiveViewIndex = safeIdx;
             ActiveViewDef = viewDefs[safeIdx];
 
-            // Padded Bounding Box
+            // Padded Bounding Box (nunca encolhe abaixo de totalBbox para a câmera não entrar no modelo;
+            // zoom < 1.0 é aplicado no frustum 2D preservando CameraLocation e near/far fora do edifício)
             var paddedBbox = totalBbox;
             if (PresetPadding > 1.0)
             {
@@ -382,6 +416,7 @@ namespace Buraqueira_Tools
                 double padDelta = (PresetPadding - 1.0) * diag * 0.5;
                 paddedBbox.Inflate(padDelta);
             }
+            double frustumZoomScale = PresetPadding < 1.0 ? Math.Max(0.1, PresetPadding) : 1.0;
 
             // ==========================================
             // APLICAÇÃO NO VIEWPORT DO RHINO
@@ -404,9 +439,33 @@ namespace Buraqueira_Tools
                 }
             }
 
+            // ==========================================
+            // CORTES 3D VINCULADOS À VISTA ATIVA (PLANTA / LATERAL / QUALQUER ÂNGULO)
+            // ==========================================
+            var rawCuts = new List<object>();
+            DA.GetDataList(11, rawCuts);
+
+            Plane activeCutPlane = Plane.Unset;
+            bool hasActiveCut = false;
+            if (rawCuts != null && rawCuts.Count > 0)
+            {
+                object cutItem = ActiveViewIndex < rawCuts.Count
+                    ? rawCuts[ActiveViewIndex]
+                    : (rawCuts.Count == 1 ? rawCuts[0] : null);
+
+                Vector3d camDir = totalBbox.Center - ActiveViewDef.CameraLocation;
+                if (TryParseCutPlane(cutItem, totalBbox, CurrentModelDirection, camDir, out Plane parsedCut))
+                {
+                    activeCutPlane = parsedCut;
+                    hasActiveCut = true;
+                }
+            }
+
             if (inApply && targetView != null && targetView.ActiveViewport != null)
             {
-                ApplyViewToViewport(targetView.ActiveViewport, ActiveViewDef, paddedBbox, ProjectionMode);
+                ApplyViewToViewport(targetView.ActiveViewport, ActiveViewDef, paddedBbox, ProjectionMode, frustumZoomScale);
+                if (rawCuts != null && rawCuts.Count > 0)
+                    SyncManagedClippingPlane(doc, targetView.ActiveViewport, totalBbox, hasActiveCut, activeCutPlane);
                 if (doc != null && doc.Views != null && doc.Views.ActiveView != targetView)
                     doc.Views.ActiveView = targetView;
                 targetView.Redraw();
@@ -418,7 +477,7 @@ namespace Buraqueira_Tools
             // ==========================================
             if (inSaveNamed && doc != null && targetView != null && targetView.ActiveViewport != null)
             {
-                SaveAllNamedViews(doc, targetView, viewDefs, paddedBbox, ProjectionMode, ActiveViewDef);
+                SaveAllNamedViews(doc, targetView, viewDefs, paddedBbox, ProjectionMode, ActiveViewDef, frustumZoomScale);
             }
 
             // ==========================================
@@ -437,6 +496,7 @@ namespace Buraqueira_Tools
             DA.SetData(7, totalBbox.Center);
             DA.SetDataList(8, viewDefs.Select(v => v.ViewPlane).ToList());
             DA.SetData(9, GenerateDataReport(viewDefs, ActiveViewDef, totalBbox, inDir, effectiveViewName));
+            DA.SetData(10, hasActiveCut ? activeCutPlane : Plane.Unset);
         }
 
         private void ClearOutputs(IGH_DataAccess DA)
@@ -451,6 +511,118 @@ namespace Buraqueira_Tools
             DA.SetData(7, Point3d.Unset);
             DA.SetDataList(8, new List<Plane>());
             DA.SetData(9, "Sem dados.");
+            DA.SetData(10, Plane.Unset);
+        }
+
+        // ==========================================
+        // PARSE DE CORTES 3D (PLANTA, LATERAL, QUALQUER ÂNGULO) & CLIPPING PLANE
+        // ==========================================
+        private const string ManagedCutUserKey = "GlauxPillViewGenCutId";
+
+        /// <summary>
+        /// Interpreta um corte 3D (Plane, Line/Curve, número Z ou texto 'none'/'Z=1.5'/'X=5'/'Y=3'/'Slice=0.5'/'Angle=45')
+        /// e orienta ZAxis na mesma direção de <paramref name="cameraDirectionIntoModel"/> (convenção Rhino ClippingPlane:
+        /// mantém o semi-espaço positivo +ZAxis).
+        /// </summary>
+        public static bool TryParseCutPlane(
+            object raw,
+            BoundingBox modelBbox,
+            Vector3d modelFront,
+            Vector3d cameraDirectionIntoModel,
+            out Plane cutPlane)
+            => PillViewCameraMath.TryParseCutPlane(raw, modelBbox, modelFront, cameraDirectionIntoModel, out cutPlane);
+
+        private void SyncManagedClippingPlane(RhinoDoc doc, RhinoViewport vp, BoundingBox bbox, bool hasCut, Plane cutPlane)
+        {
+            if (doc?.Objects == null || vp == null) return;
+            string tag = InstanceGuid.ToString();
+
+            // Remove instâncias anteriores gerenciadas (inclusive se estiverem em layer travada/oculta)
+            var settings = new ObjectEnumeratorSettings
+            {
+                ObjectTypeFilter = ObjectType.ClipPlane,
+                NormalObjects = true,
+                LockedObjects = true,
+                HiddenObjects = true,
+                ReferenceObjects = false
+            };
+            var toDelete = new List<Guid>();
+            foreach (RhinoObject obj in doc.Objects.GetObjectList(settings))
+            {
+                if (obj == null || obj.IsDeleted) continue;
+                string objTag = obj.Attributes?.GetUserString(ManagedCutUserKey);
+                if (objTag == tag || (!string.IsNullOrEmpty(objTag) && (obj.Name ?? "").StartsWith("Glaux_Cut_", StringComparison.OrdinalIgnoreCase)))
+                    toDelete.Add(obj.Id);
+            }
+            for (int i = 0; i < toDelete.Count; i++)
+            {
+                doc.Objects.Show(toDelete[i], ignoreLayerMode: true);
+                doc.Objects.Unlock(toDelete[i], ignoreLayerMode: true);
+                doc.Objects.Delete(toDelete[i], quiet: true);
+            }
+
+            if (!hasCut || !cutPlane.IsValid) return;
+
+            // Como o Clipping Plane do Rhino é um plano matemático infinito, deslocar sua origem ao longo de XAxis
+            // (que pertence ao próprio plano) mantém o corte 100% idêntico e remove o quadrado azul/linha da frente do modelo.
+            Plane widgetPlane = cutPlane;
+            double size;
+            if (ShowCutWidgetInRhino)
+            {
+                size = bbox.IsValid ? Math.Max(2.0, bbox.Diagonal.Length * 0.25) : 5.0;
+            }
+            else
+            {
+                double off = bbox.IsValid ? Math.Max(500.0, bbox.Diagonal.Length * 25.0) : 5000.0;
+                Vector3d xDir = cutPlane.XAxis;
+                if (!xDir.Unitize()) xDir = Vector3d.XAxis;
+                widgetPlane = new Plane(cutPlane.Origin + xDir * off, cutPlane.XAxis, cutPlane.YAxis);
+                size = 0.05;
+            }
+
+            var attrs = new ObjectAttributes
+            {
+                Name = $"Glaux_Cut_{PresetPrefix}",
+                ColorSource = ObjectColorSource.ColorFromObject,
+                ObjectColor = Color.FromArgb(14, 165, 233)
+            };
+            attrs.SetUserString(ManagedCutUserKey, tag);
+
+            doc.Objects.AddClippingPlane(widgetPlane, size, size, new[] { vp.Id }, attrs);
+        }
+
+        public override void RemovedFromDocument(GH_Document document)
+        {
+            try
+            {
+                var doc = RhinoDoc.ActiveDoc;
+                if (doc?.Objects != null)
+                {
+                    string tag = InstanceGuid.ToString();
+                    var settings = new ObjectEnumeratorSettings
+                    {
+                        ObjectTypeFilter = ObjectType.ClipPlane,
+                        NormalObjects = true,
+                        LockedObjects = true,
+                        HiddenObjects = true,
+                        ReferenceObjects = false
+                    };
+                    var toDelete = new List<Guid>();
+                    foreach (RhinoObject obj in doc.Objects.GetObjectList(settings))
+                    {
+                        if (obj != null && !obj.IsDeleted && obj.Attributes?.GetUserString(ManagedCutUserKey) == tag)
+                            toDelete.Add(obj.Id);
+                    }
+                    for (int i = 0; i < toDelete.Count; i++)
+                    {
+                        doc.Objects.Show(toDelete[i], ignoreLayerMode: true);
+                        doc.Objects.Unlock(toDelete[i], ignoreLayerMode: true);
+                        doc.Objects.Delete(toDelete[i], quiet: true);
+                    }
+                }
+            }
+            catch { }
+            base.RemovedFromDocument(document);
         }
 
         // ==========================================
@@ -748,6 +920,46 @@ namespace Buraqueira_Tools
             }
 
             var selected = new List<ViewDefinition>();
+            var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddCustomOrClone(ViewDefinition proto, string rawLabel, bool isFromGroup)
+            {
+                if (isFromGroup)
+                {
+                    if (usedIds.Add(proto.Id)) selected.Add(proto);
+                    return;
+                }
+
+                string trimmed = (rawLabel ?? "").Trim();
+                bool isPlainCanonical = IsPlainCanonicalLabel(trimmed, proto.Id);
+
+                string desiredId = proto.Id;
+                string desiredDisplay = proto.DisplayName;
+                string desiredFile = proto.FileName;
+                string desiredTitle = proto.EditorialTitle;
+
+                if (!isPlainCanonical && !string.IsNullOrEmpty(trimmed))
+                {
+                    string safeSuffix = SanitizeViewId(trimmed);
+                    desiredId = string.IsNullOrEmpty(safeSuffix) ? proto.Id : safeSuffix;
+                    desiredDisplay = trimmed;
+                    desiredFile = $"{prefix}_{desiredId}";
+                    desiredTitle = $"{trimmed} — {prefix}";
+                }
+
+                if (!usedIds.Add(desiredId))
+                {
+                    int n = 2;
+                    while (!usedIds.Add($"{desiredId}_{n}")) n++;
+                    desiredId = $"{desiredId}_{n}";
+                    desiredDisplay = $"{desiredDisplay} {n}";
+                    desiredFile = $"{prefix}_{desiredId}";
+                    desiredTitle = $"{desiredDisplay} — {prefix}";
+                }
+
+                selected.Add(CloneViewDef(proto, desiredId, desiredDisplay, desiredFile, desiredTitle));
+            }
+
             foreach (var req in requestedViews)
             {
                 if (string.IsNullOrWhiteSpace(req)) continue;
@@ -755,69 +967,106 @@ namespace Buraqueira_Tools
 
                 if (cleanReq.Contains("alliso") || cleanReq == "isometric" || cleanReq == "isometrics" || cleanReq == "isometrica" || cleanReq == "isométrica" || cleanReq == "isometricas" || cleanReq == "isométricas" || cleanReq == "axonometric")
                 {
-                    selected.AddRange(catalog.Where(c => c.Id.StartsWith("Isometric")));
+                    foreach (var c in catalog.Where(c => c.Id.StartsWith("Isometric")))
+                        AddCustomOrClone(c, c.DisplayName, isFromGroup: true);
                 }
                 else if (cleanReq.Contains("allortho") || cleanReq == "orthogonal" || cleanReq == "elevations" || cleanReq == "fachadas")
                 {
-                    selected.AddRange(catalog.Where(c => c.Id == "Front" || c.Id == "Back" || c.Id == "Left" || c.Id == "Right" || c.Id == "Top" || c.Id == "Bottom"));
+                    foreach (var c in catalog.Where(c => c.Id == "Front" || c.Id == "Back" || c.Id == "Left" || c.Id == "Right" || c.Id == "Top" || c.Id == "Bottom"))
+                        AddCustomOrClone(c, c.DisplayName, isFromGroup: true);
                 }
-                else if (cleanReq.Contains("isone") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("ne")) || cleanReq.Contains("nordeste") || cleanReq == "ne")
+                else if (cleanReq.Contains("isone") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.Contains("ne")) || cleanReq.Contains("nordeste") || cleanReq == "ne")
                 {
-                    selected.Add(catalog.First(c => c.Id == "Isometric_NE"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Isometric_NE"), req, isFromGroup: false);
                 }
-                else if (cleanReq.Contains("isonw") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("nw")) || cleanReq.Contains("noroeste") || cleanReq == "nw")
+                else if (cleanReq.Contains("isonw") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.Contains("nw")) || cleanReq.Contains("noroeste") || cleanReq == "nw")
                 {
-                    selected.Add(catalog.First(c => c.Id == "Isometric_NW"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Isometric_NW"), req, isFromGroup: false);
                 }
-                else if (cleanReq.Contains("isose") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("se")) || cleanReq.Contains("sudeste") || cleanReq == "se")
+                else if (cleanReq.Contains("isose") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.Contains("se")) || cleanReq.Contains("sudeste") || cleanReq == "se")
                 {
-                    selected.Add(catalog.First(c => c.Id == "Isometric_SE"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Isometric_SE"), req, isFromGroup: false);
                 }
-                else if (cleanReq.Contains("isosw") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.EndsWith("sw")) || cleanReq.Contains("sudoeste") || cleanReq == "sw")
+                else if (cleanReq.Contains("isosw") || ((cleanReq.Contains("iso") || cleanReq.Contains("axo")) && cleanReq.Contains("sw")) || cleanReq.Contains("sudoeste") || cleanReq == "sw")
                 {
-                    selected.Add(catalog.First(c => c.Id == "Isometric_SW"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Isometric_SW"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("front") || cleanReq.Contains("frente") || cleanReq.Contains("frontal") || cleanReq.Contains("fachada"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Front"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Front"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("back") || cleanReq.Contains("posterior") || cleanReq.Contains("fundo") || cleanReq.Contains("costas") || cleanReq.Contains("traseira"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Back"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Back"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("left") || cleanReq.Contains("esquerda"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Left"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Left"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("right") || cleanReq.Contains("direita"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Right"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Right"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("top") || cleanReq.Contains("topo") || cleanReq.Contains("planta") || cleanReq.Contains("superior"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Top"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Top"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("bottom") || cleanReq.Contains("inferior"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Bottom"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Bottom"), req, isFromGroup: false);
                 }
                 else if (cleanReq.Contains("persp") || cleanReq.Contains("perspectiva"))
                 {
-                    selected.Add(catalog.First(c => c.Id == "Perspective"));
+                    AddCustomOrClone(catalog.First(c => c.Id == "Perspective"), req, isFromGroup: false);
                 }
             }
 
-            // Elimina duplicatas preservando a ordem
-            var result = new List<ViewDefinition>();
-            foreach (var item in selected)
+            return selected.Count > 0 ? selected : catalog;
+        }
+
+        private static bool IsPlainCanonicalLabel(string raw, string protoId)
+        {
+            string norm = (raw ?? "").Trim().ToLowerInvariant().Replace(" ", "").Replace("_", "").Replace("-", "");
+            return norm == protoId.ToLowerInvariant().Replace("_", "") ||
+                   norm == "top" || norm == "topo" || norm == "planta" || norm == "superior" ||
+                   norm == "front" || norm == "frente" || norm == "frontal" ||
+                   norm == "back" || norm == "posterior" || norm == "fundo" ||
+                   norm == "left" || norm == "esquerda" ||
+                   norm == "right" || norm == "direita" ||
+                   norm == "bottom" || norm == "inferior" ||
+                   norm == "perspective" || norm == "perspectiva" || norm == "persp" ||
+                   norm == "ne" || norm == "nw" || norm == "se" || norm == "sw";
+        }
+
+        private static string SanitizeViewId(string text)
+        {
+            var sb = new StringBuilder();
+            bool prevUnderscore = false;
+            foreach (char ch in (text ?? "").Trim())
             {
-                if (!result.Any(r => r.Id == item.Id))
-                {
-                    result.Add(item);
-                }
+                if (char.IsLetterOrDigit(ch)) { sb.Append(ch); prevUnderscore = false; }
+                else if (!prevUnderscore && sb.Length > 0) { sb.Append('_'); prevUnderscore = true; }
             }
+            return sb.ToString().Trim('_');
+        }
 
-            return result.Count > 0 ? result : catalog;
+        private static ViewDefinition CloneViewDef(ViewDefinition proto, string id, string displayName, string fileName, string title)
+        {
+            return new ViewDefinition
+            {
+                Id = id,
+                DisplayName = displayName,
+                FileName = fileName,
+                EditorialTitle = title,
+                Target = proto.Target,
+                CameraLocation = proto.CameraLocation,
+                CameraUp = proto.CameraUp,
+                DirectionToCamera = proto.DirectionToCamera,
+                IsParallel = proto.IsParallel,
+                ViewPlane = proto.ViewPlane,
+                AzimuthDeg = proto.AzimuthDeg,
+                ElevationDeg = proto.ElevationDeg
+            };
         }
 
         private ViewDefinition CreateDef(
@@ -866,7 +1115,8 @@ namespace Buraqueira_Tools
             RhinoViewport vp,
             ViewDefinition def,
             BoundingBox paddedBbox,
-            string projMode)
+            string projMode,
+            double frustumZoomScale = 1.0)
         {
             if (vp == null || def == null) return;
 
@@ -970,6 +1220,24 @@ namespace Buraqueira_Tools
                 vp.CameraUp = camUp;
                 vp.ZoomBoundingBox(paddedBbox);
             }
+
+            // 5. Quando Padding < 1.0, aplica zoom ótico apenas no frustum 2D (left/right/bottom/top),
+            //    mantendo a posição da câmera e os planos near/far fora de todo o edifício (sem cortar pavimentos!)
+            if (frustumZoomScale < 0.9999 && frustumZoomScale >= 0.1)
+            {
+                using (var vi = new ViewportInfo(vp))
+                {
+                    if (vi.GetFrustum(out double left, out double right, out double bottom, out double top, out double near, out double far))
+                    {
+                        double cx = (left + right) * 0.5;
+                        double cy = (bottom + top) * 0.5;
+                        double hx = (right - left) * 0.5 * frustumZoomScale;
+                        double hy = (top - bottom) * 0.5 * frustumZoomScale;
+                        if (vi.SetFrustum(cx - hx, cx + hx, cy - hy, cy + hy, near, far))
+                            vp.SetViewProjection(vi, true);
+                    }
+                }
+            }
         }
 
         private void SaveAllNamedViews(
@@ -978,7 +1246,8 @@ namespace Buraqueira_Tools
             List<ViewDefinition> defs,
             BoundingBox paddedBbox,
             string projMode,
-            ViewDefinition activeDef)
+            ViewDefinition activeDef,
+            double frustumZoomScale = 1.0)
         {
             if (doc == null || targetView == null || defs == null) return;
             var vp = targetView.ActiveViewport;
@@ -986,7 +1255,7 @@ namespace Buraqueira_Tools
 
             foreach (var def in defs)
             {
-                ApplyViewToViewport(vp, def, paddedBbox, projMode);
+                ApplyViewToViewport(vp, def, paddedBbox, projMode, frustumZoomScale);
 
                 var vi = new ViewInfo(vp)
                 {
@@ -1002,7 +1271,7 @@ namespace Buraqueira_Tools
             }
 
             // Restaura a vista ativa selecionada no viewport
-            ApplyViewToViewport(vp, activeDef, paddedBbox, projMode);
+            ApplyViewToViewport(vp, activeDef, paddedBbox, projMode, frustumZoomScale);
             targetView.Redraw();
         }
 
@@ -1088,6 +1357,8 @@ namespace Buraqueira_Tools
             writer.SetString("TargetViewportName", TargetViewportName);
             writer.SetString("ProjectionMode", ProjectionMode);
             writer.SetBoolean("AutoAlignToGeometry", AutoAlignToGeometry);
+            writer.SetBoolean("ShowPreviewGuides", ShowPreviewGuides);
+            writer.SetBoolean("ShowCutWidgetInRhino", ShowCutWidgetInRhino);
             return base.Write(writer);
         }
 
@@ -1101,6 +1372,8 @@ namespace Buraqueira_Tools
             if (reader.ItemExists("TargetViewportName")) TargetViewportName = reader.GetString("TargetViewportName");
             if (reader.ItemExists("ProjectionMode")) ProjectionMode = reader.GetString("ProjectionMode");
             if (reader.ItemExists("AutoAlignToGeometry")) AutoAlignToGeometry = reader.GetBoolean("AutoAlignToGeometry");
+            if (reader.ItemExists("ShowPreviewGuides")) ShowPreviewGuides = reader.GetBoolean("ShowPreviewGuides");
+            if (reader.ItemExists("ShowCutWidgetInRhino")) ShowCutWidgetInRhino = reader.GetBoolean("ShowCutWidgetInRhino");
             return base.Read(reader);
         }
 
@@ -1139,6 +1412,23 @@ namespace Buraqueira_Tools
                 ExpireSolution(true);
             });
             mAlign.Checked = AutoAlignToGeometry;
+
+            var mGuides = Menu_AppendItem(menu, "Exibir Planos/Guias no Viewport", (s, e) =>
+            {
+                RecordUndoEvent("Toggle ShowPreviewGuides");
+                ShowPreviewGuides = !ShowPreviewGuides;
+                ExpirePreview(true);
+            });
+            mGuides.Checked = ShowPreviewGuides;
+
+            var mClipWidget = Menu_AppendItem(menu, "Exibir Ícone do Clipping Plane no Rhino", (s, e) =>
+            {
+                RecordUndoEvent("Toggle ShowCutWidgetInRhino");
+                ShowCutWidgetInRhino = !ShowCutWidgetInRhino;
+                _forceApply = true;
+                ExpireSolution(true);
+            });
+            mClipWidget.Checked = ShowCutWidgetInRhino;
 
             Menu_AppendSeparator(menu);
 
@@ -1512,6 +1802,160 @@ namespace Buraqueira_Tools
         public static Vector3d FrontVectorFromAxisAngle(double angleRad)
         {
             return new Vector3d(-Math.Sin(angleRad), Math.Cos(angleRad), 0.0);
+        }
+
+        public static bool TryParseCutPlane(
+            object raw,
+            BoundingBox modelBbox,
+            Vector3d modelFront,
+            Vector3d cameraDirectionIntoModel,
+            out Plane cutPlane)
+        {
+            cutPlane = Plane.Unset;
+            if (raw == null) return false;
+            if (raw is IGH_Goo goo) raw = goo.ScriptVariable();
+            if (raw == null) return false;
+
+            Point3d center = modelBbox.IsValid ? modelBbox.Center : Point3d.Origin;
+            Vector3d camDir = NormalizeVec(cameraDirectionIntoModel, new Vector3d(0, 0, -1));
+            Vector3d front = NormalizeVec(new Vector3d(modelFront.X, modelFront.Y, 0.0), Vector3d.YAxis);
+            Vector3d right = new Vector3d(front.Y, -front.X, 0.0);
+
+            if (raw is Plane pl && pl.IsValid)
+            {
+                cutPlane = OrientPlaneToKeep(pl, camDir);
+                return true;
+            }
+            if (raw is Line ln && ln.IsValid && ln.Length > 1e-6)
+            {
+                Vector3d d = NormalizeVec(new Vector3d(ln.Direction.X, ln.Direction.Y, 0.0), Vector3d.XAxis);
+                cutPlane = OrientPlaneToKeep(MakePlaneManaged(ln.From, d, Vector3d.ZAxis), camDir);
+                return true;
+            }
+            if (raw is Curve crv && crv.IsValid)
+            {
+                Point3d p0 = crv.PointAtStart;
+                Point3d p1 = crv.PointAtEnd;
+                Vector3d d = NormalizeVec(new Vector3d(p1.X - p0.X, p1.Y - p0.Y, 0.0), Vector3d.XAxis);
+                cutPlane = OrientPlaneToKeep(MakePlaneManaged(p0, d, Vector3d.ZAxis), camDir);
+                return true;
+            }
+            if (raw is double zNum && !double.IsNaN(zNum) && !double.IsInfinity(zNum))
+            {
+                cutPlane = BuildHorizontalCut(center, zNum, camDir);
+                return true;
+            }
+            if (raw is int zInt)
+            {
+                cutPlane = BuildHorizontalCut(center, zInt, camDir);
+                return true;
+            }
+            if (raw is string text)
+            {
+                string s = text.Trim();
+                if (string.IsNullOrEmpty(s)) return false;
+                string low = s.ToLowerInvariant();
+                if (low == "none" || low == "nenhum" || low == "off" || low == "null" || low == "-")
+                    return false;
+
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
+                string norm = low.Replace(',', '.').Replace(':', '=');
+
+                if (double.TryParse(norm, System.Globalization.NumberStyles.Float, inv, out double directZ))
+                {
+                    cutPlane = BuildHorizontalCut(center, directZ, camDir);
+                    return true;
+                }
+                if (norm.StartsWith("z=") && double.TryParse(norm.Substring(2), System.Globalization.NumberStyles.Float, inv, out double zv))
+                {
+                    cutPlane = BuildHorizontalCut(center, zv, camDir);
+                    return true;
+                }
+                if (norm.StartsWith("x=") && double.TryParse(norm.Substring(2), System.Globalization.NumberStyles.Float, inv, out double xv))
+                {
+                    cutPlane = OrientPlaneToKeep(MakePlaneManaged(new Point3d(xv, center.Y, center.Z), Vector3d.YAxis, Vector3d.ZAxis), camDir);
+                    return true;
+                }
+                if (norm.StartsWith("y=") && double.TryParse(norm.Substring(2), System.Globalization.NumberStyles.Float, inv, out double yv))
+                {
+                    cutPlane = OrientPlaneToKeep(MakePlaneManaged(new Point3d(center.X, yv, center.Z), Vector3d.XAxis, Vector3d.ZAxis), camDir);
+                    return true;
+                }
+                if (norm == "center" || norm == "centro" || norm.StartsWith("slice=") || norm.StartsWith("corte="))
+                {
+                    double frac = 0.5;
+                    int eq = norm.IndexOf('=');
+                    if (eq > 0 && double.TryParse(norm.Substring(eq + 1), System.Globalization.NumberStyles.Float, inv, out double parsedFrac))
+                        frac = Math.Max(0.01, Math.Min(0.99, parsedFrac));
+
+                    Point3d pt = center;
+                    if (modelBbox.IsValid)
+                    {
+                        Point3d[] corners = modelBbox.GetCorners();
+                        double minProj = double.MaxValue, maxProj = double.MinValue;
+                        for (int i = 0; i < corners.Length; i++)
+                        {
+                            double pr = corners[i].X * camDir.X + corners[i].Y * camDir.Y + corners[i].Z * camDir.Z;
+                            if (pr < minProj) minProj = pr;
+                            if (pr > maxProj) maxProj = pr;
+                        }
+                        double targetProj = minProj + frac * (maxProj - minProj);
+                        double curProj = center.X * camDir.X + center.Y * camDir.Y + center.Z * camDir.Z;
+                        pt = center + camDir * (targetProj - curProj);
+                    }
+                    Vector3d refUp = Math.Abs(camDir.Z) < 0.98 ? Vector3d.ZAxis : front;
+                    Vector3d px = NormalizeVec(CrossVec(refUp, camDir), right);
+                    Vector3d py = NormalizeVec(CrossVec(camDir, px), refUp);
+                    cutPlane = MakePlaneManaged(pt, px, py);
+                    return true;
+                }
+                if (norm.StartsWith("angle=") || norm.StartsWith("ang="))
+                {
+                    int eq = norm.IndexOf('=');
+                    if (double.TryParse(norm.Substring(eq + 1), System.Globalization.NumberStyles.Float, inv, out double angDeg))
+                    {
+                        double rad = angDeg * Math.PI / 180.0;
+                        Vector3d lineDir = new Vector3d(Math.Cos(rad), Math.Sin(rad), 0.0);
+                        cutPlane = OrientPlaneToKeep(MakePlaneManaged(center, lineDir, Vector3d.ZAxis), camDir);
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static Plane MakePlaneManaged(Point3d origin, Vector3d xAxis, Vector3d yAxis)
+        {
+            Vector3d ux = NormalizeVec(xAxis, Vector3d.XAxis);
+            Vector3d uz = NormalizeVec(CrossVec(ux, yAxis), Vector3d.ZAxis);
+            Vector3d uy = NormalizeVec(CrossVec(uz, ux), Vector3d.YAxis);
+            return new Plane { Origin = origin, XAxis = ux, YAxis = uy, ZAxis = uz };
+        }
+
+        private static Plane BuildHorizontalCut(Point3d center, double zHeight, Vector3d camDir)
+        {
+            var pt = new Point3d(center.X, center.Y, zHeight);
+            return camDir.Z > 0.15
+                ? MakePlaneManaged(pt, Vector3d.XAxis, Vector3d.YAxis)
+                : MakePlaneManaged(pt, Vector3d.XAxis, -Vector3d.YAxis);
+        }
+
+        private static Plane OrientPlaneToKeep(Plane pl, Vector3d keepDir)
+        {
+            double dot = pl.ZAxis.X * keepDir.X + pl.ZAxis.Y * keepDir.Y + pl.ZAxis.Z * keepDir.Z;
+            if (dot < -1e-6)
+                pl = new Plane { Origin = pl.Origin, XAxis = pl.XAxis, YAxis = -pl.YAxis, ZAxis = -pl.ZAxis };
+            return pl;
+        }
+
+        private static Vector3d CrossVec(Vector3d a, Vector3d b) =>
+            new Vector3d(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
+
+        private static Vector3d NormalizeVec(Vector3d v, Vector3d fallback)
+        {
+            double len = Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+            return len > 1e-12 ? new Vector3d(v.X / len, v.Y / len, v.Z / len) : fallback;
         }
     }
 }

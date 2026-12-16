@@ -450,6 +450,12 @@ namespace Buraqueira_Tools
         private static Bitmap _pillViewLayer;
         public static Bitmap PillViewLayer => _pillViewLayer ?? (_pillViewLayer = DrawPillViewLayer());
 
+        private static Bitmap _pillOutline;
+        public static Bitmap PillOutline => _pillOutline ?? (_pillOutline = DrawPillOutline());
+
+        private static Bitmap _pillClippingPlane;
+        public static Bitmap PillClippingPlane => _pillClippingPlane ?? (_pillClippingPlane = DrawPillClippingPlane());
+
         private static Bitmap _duplicateInspector;
         public static Bitmap DuplicateInspector => _duplicateInspector ?? (_duplicateInspector = DrawDuplicateInspector());
 
@@ -6629,6 +6635,88 @@ namespace Buraqueira_Tools
                 using (var brPupil = new SolidBrush(Color.FromArgb(15, 23, 42)))
                 {
                     g.FillEllipse(brPupil, 10.2f, 3.7f, 3.6f, 3.6f);
+                }
+            }
+            return bmp;
+        }
+
+        private static Bitmap DrawPillOutline()
+        {
+            var bmp = new Bitmap(24, 24, PixelFormat.Format32bppArgb);
+            using (var g = InitGfx(bmp))
+            {
+                g.Clear(Color.Transparent);
+
+                // Cubo axonométrico branco com contorno externo (hexágono) preto grosso e arestas internas (Y) cinza finas
+                var hex = new[]
+                {
+                    new PointF(12f, 2.5f),
+                    new PointF(20.5f, 7.2f),
+                    new PointF(20.5f, 16.8f),
+                    new PointF(12f, 21.5f),
+                    new PointF(3.5f, 16.8f),
+                    new PointF(3.5f, 7.2f)
+                };
+                using (var brFill = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                    g.FillPolygon(brFill, hex);
+
+                // Sombra sutil na face direita
+                var rightFace = new[] { new PointF(12f, 12f), new PointF(20.5f, 7.2f), new PointF(20.5f, 16.8f), new PointF(12f, 21.5f) };
+                using (var brShade = new SolidBrush(Color.FromArgb(226, 232, 240)))
+                    g.FillPolygon(brShade, rightFace);
+
+                // Arestas internas (Y fino cinza)
+                using (var innerPen = new Pen(Color.FromArgb(100, 116, 139), 1.1f))
+                {
+                    g.DrawLine(innerPen, 12f, 12f, 3.5f, 7.2f);
+                    g.DrawLine(innerPen, 12f, 12f, 20.5f, 7.2f);
+                    g.DrawLine(innerPen, 12f, 12f, 12f, 21.5f);
+                }
+
+                // Contorno externo (silhueta preta grossa)
+                using (var outerPen = new Pen(Color.FromArgb(15, 23, 42), 2.4f) { LineJoin = LineJoin.Round })
+                    g.DrawPolygon(outerPen, hex);
+            }
+            return bmp;
+        }
+
+        private static Bitmap DrawPillClippingPlane()
+        {
+            var bmp = new Bitmap(24, 24, PixelFormat.Format32bppArgb);
+            using (var g = InitGfx(bmp))
+            {
+                g.Clear(Color.Transparent);
+
+                // Parte inferior mantida do bloco (cinza claro)
+                var bot = new[] { new PointF(4f, 12f), new PointF(12f, 16.5f), new PointF(20f, 12f), new PointF(20f, 17.5f), new PointF(12f, 22f), new PointF(4f, 17.5f) };
+                using (var brBot = new SolidBrush(Color.FromArgb(226, 232, 240)))
+                using (var penBot = new Pen(Color.FromArgb(30, 41, 59), 1.3f))
+                {
+                    g.FillPolygon(brBot, bot);
+                    g.DrawPolygon(penBot, bot);
+                }
+
+                // Plano de corte translúcido ciano + pochê escuro no meio
+                var planeQuad = new[] { new PointF(12f, 5.5f), new PointF(22.5f, 11.2f), new PointF(12f, 16.8f), new PointF(1.5f, 11.2f) };
+                using (var brPl = new SolidBrush(Color.FromArgb(120, 14, 165, 233)))
+                using (var penPl = new Pen(Color.FromArgb(2, 132, 199), 1.4f))
+                {
+                    g.FillPolygon(brPl, planeQuad);
+                    g.DrawPolygon(penPl, planeQuad);
+                }
+
+                // Seção cortada (pochê preto)
+                var poche = new[] { new PointF(12f, 7.6f), new PointF(18.5f, 11.2f), new PointF(12f, 14.8f), new PointF(5.5f, 11.2f) };
+                using (var brPoche = new SolidBrush(Color.FromArgb(15, 23, 42)))
+                    g.FillPolygon(brPoche, poche);
+
+                // Topo cortado tracejado (representando a parte removida acima)
+                using (var penDash = new Pen(Color.FromArgb(140, 100, 116, 139), 1.0f) { DashStyle = DashStyle.Dash })
+                {
+                    g.DrawLine(penDash, 5.5f, 11.2f, 5.5f, 5.5f);
+                    g.DrawLine(penDash, 18.5f, 11.2f, 18.5f, 5.5f);
+                    g.DrawLine(penDash, 5.5f, 5.5f, 12f, 2.2f);
+                    g.DrawLine(penDash, 12f, 2.2f, 18.5f, 5.5f);
                 }
             }
             return bmp;

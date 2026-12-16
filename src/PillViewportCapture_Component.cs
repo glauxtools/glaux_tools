@@ -61,6 +61,8 @@ namespace Buraqueira_Tools
         // Controle de Triggers
         private bool _forceCapture = false;
         private bool _forceSave = false;
+        private bool _isPostSolutionCapturePass = false;
+        private bool _postSolutionHookAttached = false;
 
         // Anotações sobrepostas na imagem capturada
         public string AnnotationTitle = "";
@@ -71,6 +73,7 @@ namespace Buraqueira_Tools
         public string AnnotationSource = "";
         public string LegendReportText = "";
         public List<Color> LegendColorStops = null;
+        public bool RawImageOnly { get; set; } = false;
 
         public PillViewportCapture_Component()
             : base(
@@ -374,6 +377,37 @@ namespace Buraqueira_Tools
 
             CurrentDisplayModeName = requestedMode != null ? requestedMode.EnglishName : (originalMode != null ? originalMode.EnglishName : "Active");
 
+            // 5.5 Sincronização pós-solução:
+            // Quando a captura é disparada por mudança de parâmetros (ex.: troca de vista/corte no Pill View Generator),
+            // adia a fotografia para logo após o SolutionEnd do Grasshopper para garantir que Pill Outline,
+            // Spatial Heatmap e Clipping Planes do Rhino já tenham finalizado e redesenhado a tela (evita defasagem de 1 passo).
+            var ghDocSync = OnPingDocument();
+            if (!_isPostSolutionCapturePass && !_forceCapture && ghDocSync != null)
+            {
+                if (!_postSolutionHookAttached)
+                {
+                    _postSolutionHookAttached = true;
+                    void OnSolutionEnd(object sender, GH_SolutionEventArgs e)
+                    {
+                        ghDocSync.SolutionEnd -= OnSolutionEnd;
+                        _postSolutionHookAttached = false;
+                        ghDocSync.ScheduleSolution(25, d =>
+                        {
+                            _isPostSolutionCapturePass = true;
+                            ExpireSolution(false);
+                        });
+                    }
+                    ghDocSync.SolutionEnd += OnSolutionEnd;
+                }
+
+                // Mantém saídas consistentes enquanto aguarda o passe sincronizado
+                DA.SetData(0, LastSavedFilePath ?? "");
+                DA.SetData(1, CapturedBitmap != null ? new GH_ObjectWrapper(CapturedBitmap) : null);
+                DA.SetData(2, CapturedBitmap != null);
+                DA.SetData(3, "Sincronizando viewport pós-solução...");
+                return;
+            }
+
             // 6. Execução da Captura via RhinoCommon
             bool swapped = false;
             Bitmap fullBmp = null;
@@ -385,7 +419,8 @@ namespace Buraqueira_Tools
                     swapped = true;
                 }
 
-                // Garante que a câmera e o modo de exibição estejam 100% sincronizados antes da captura
+                // Garante que a câmera, Clipping Planes e previews do Grasshopper estejam 100% sincronizados antes da captura
+                doc.Views.Redraw();
                 view.Redraw();
                 RhinoApp.Wait();
 
@@ -504,6 +539,12 @@ namespace Buraqueira_Tools
             Message = "";
         }
 
+        protected override void AfterSolveInstance()
+        {
+            base.AfterSolveInstance();
+            _isPostSolutionCapturePass = false;
+        }
+
         // ==========================================
         // ATUALIZAÇÃO E CACHE DE IMAGEM
         // ==========================================
@@ -514,7 +555,7 @@ namespace Buraqueira_Tools
 
             Bitmap finalBmp = fullBmp;
 
-            if (fullBmp != null)
+            if (fullBmp != null && !RawImageOnly)
             {
                 if (UseEditorialLayout && !transparent)
                 {
@@ -719,12 +760,20 @@ namespace Buraqueira_Tools
             Menu_AppendSeparator(menu);
 
             // Toggles
+            Menu_AppendItem(menu, "🖼️ Somente Imagem Limpa (sem título, legenda ou moldura)", (s, e) =>
+            {
+                RecordUndoEvent("Toggle Raw Image Only");
+                RawImageOnly = !RawImageOnly;
+                ExpireSolution(true);
+            }, true, RawImageOnly);
+
             Menu_AppendItem(menu, "📐 Layout Editorial (Estilo Heatmap)", (s, e) =>
             {
                 RecordUndoEvent("Toggle Editorial Layout");
                 UseEditorialLayout = !UseEditorialLayout;
+                if (UseEditorialLayout) RawImageOnly = false;
                 ExpireSolution(true);
-            }, true, UseEditorialLayout);
+            }, true, UseEditorialLayout && !RawImageOnly);
 
             Menu_AppendItem(menu, "Fundo Transparente", (s, e) =>
             {
@@ -771,6 +820,7 @@ namespace Buraqueira_Tools
             writer.SetBoolean("TransparentBackground", TransparentBackground);
             writer.SetBoolean("DrawGrid", DrawGrid);
             writer.SetBoolean("UseEditorialLayout", UseEditorialLayout);
+            writer.SetBoolean("RawImageOnly", RawImageOnly);
             // Anotações
             writer.SetString("AnnotationTitle", AnnotationTitle ?? "");
             writer.SetString("AnnotationFontName", AnnotationFontName ?? "Segoe UI");
@@ -788,6 +838,7 @@ namespace Buraqueira_Tools
             if (reader.ItemExists("TransparentBackground")) TransparentBackground = reader.GetBoolean("TransparentBackground");
             if (reader.ItemExists("DrawGrid")) DrawGrid = reader.GetBoolean("DrawGrid");
             if (reader.ItemExists("UseEditorialLayout")) UseEditorialLayout = reader.GetBoolean("UseEditorialLayout");
+            if (reader.ItemExists("RawImageOnly")) RawImageOnly = reader.GetBoolean("RawImageOnly");
             // Anotações
             if (reader.ItemExists("AnnotationTitle")) AnnotationTitle = reader.GetString("AnnotationTitle");
             if (reader.ItemExists("AnnotationFontName")) AnnotationFontName = reader.GetString("AnnotationFontName");

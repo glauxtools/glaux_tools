@@ -31,9 +31,12 @@ namespace Buraqueira_Tools
     {
         public HeatmapDisplayMode DisplayMode = HeatmapDisplayMode.Standard;
         private Mesh _cachedMesh;
-        private BoundingBox _cachedBbox;
+        private readonly List<Mesh> _cachedMeshes = new List<Mesh>();
+        private BoundingBox _cachedBbox = BoundingBox.Empty;
         private bool _previewInViewport = true;
         private List<Point3d> _cachedSamplePts = new List<Point3d>();
+        private readonly List<Point3d> _allCachedSamplePts = new List<Point3d>();
+        private readonly List<List<Point3d>> _cachedPointSets = new List<List<Point3d>>();
         private List<double> _cachedSampleVals = new List<double>();
 
         // Cache para renderização no Canvas e Exportação
@@ -60,7 +63,29 @@ namespace Buraqueira_Tools
         // "Show Value Scale"; estas duas opções secundárias ficam no menu do componente para não poluir as entradas.
         public bool ShowScaleLines = true;
         public bool ShowScaleTitle = false;
+        private struct HeatmapExtremeMarker
+        {
+            public Point3d MinPt;
+            public double MinVal;
+            public Point3d MaxPt;
+            public double MaxVal;
+            public double MeanZ;
+            public string Unit;
+        }
+
+        private readonly List<HeatmapExtremeMarker> _cachedExtremes = new List<HeatmapExtremeMarker>();
+
+        public bool ShowViewportPoints = true;
+        /// <summary>Tamanho dos pontos no viewport: 0 = Automático (reduz em grades densas), ou valor fixo em px (1.5..6).</summary>
+        public float ViewportPointSize = 0f;
+        public bool ShowViewportMeshWires = true;
+        public bool ShowMinMaxMarkers = false;
+        public bool IgnoreClippingPlanes = false;
+        /// <summary>Filtro de grid visível no viewport quando há múltiplos ramos/pavimentos (-1 = todos, 0 = primeiro, 1 = segundo, ...).</summary>
+        public int VisibleGridIndex = -1;
+        private int _effectiveVisibleGridIndex = -1;
         private ZScaleDefinition _zScale;
+        private readonly List<ZScaleDefinition> _cachedZScales = new List<ZScaleDefinition>();
         private string _zScaleNote = "";
 
         /// <summary>Escala de valores calculada na última solução (null se desativada ou sem deformação em Z).</summary>
@@ -137,6 +162,7 @@ namespace Buraqueira_Tools
             pManager.AddIntegerParameter("Scale Divisions", "Div", "Quantidade aproximada de marcações da escala de valores (2 a 12). Os valores são arredondados para números legíveis (1, 2, 2.5, 5 × 10ⁿ). Padrão: 5.", GH_ParamAccess.item, 5);
             pManager.AddGenericParameter("Boundary", "Bnd", "Contorno(s) 2D/3D opcional(is) para recortar o heatmap em qualquer forma irregular (Curva fechada, Polilinha, Superfície, Brep com ou sem furos, ou Malha). Se omitido, o modo Automático já recorta pela forma real dos pontos (trapézio, leque, L, U, círculo, etc.).", GH_ParamAccess.list);
             pManager.AddGenericParameter("Grid Plane / Axis", "Axis", "Plano, Vetor, Linha, Curva ou Ângulo (em graus) opcional para alinhar os eixos (U, V) da grade do heatmap.\nSe omitido e o modo de alinhamento for Automático, o componente detecta automaticamente o eixo principal da grade de pontos ou do contorno Boundary.", GH_ParamAccess.item);
+            pManager.AddIntegerParameter("Visible Grid Index", "GridIdx", "Filtro opcional de qual grid/pavimento aparece no Viewport quando entram múltiplos ramos (-1 = todos, 0 = 1º grid, 1 = 2º grid, ...). Conecte o mesmo índice das vistas para sincronizar.", GH_ParamAccess.item, -1);
 
             pManager[2].Optional = true;
             pManager[3].Optional = true;
@@ -156,6 +182,7 @@ namespace Buraqueira_Tools
             pManager[17].Optional = true;
             pManager[18].Optional = true;
             pManager[19].Optional = true;
+            pManager[20].Optional = true;
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -167,6 +194,19 @@ namespace Buraqueira_Tools
             pManager.AddColourParameter("Vertex Colors", "Cols", "Lista de cores (System.Drawing.Color) aplicadas aos vértices.", GH_ParamAccess.list);
             pManager.AddColourParameter("Palette Stops", "Pal", "Lista de cores de parada do gradiente ativo.", GH_ParamAccess.list);
             pManager.AddTextParameter("Heatmap Report", "Rep", "Diagnóstico espacial com estatísticas de interpolação, extremos, gradiente e conformidade com o alvo.", GH_ParamAccess.item);
+        }
+
+        protected override void BeforeSolveInstance()
+        {
+            base.BeforeSolveInstance();
+            _cachedMesh = null;
+            _cachedMeshes.Clear();
+            _allCachedSamplePts.Clear();
+            _cachedPointSets.Clear();
+            _cachedExtremes.Clear();
+            _cachedZScales.Clear();
+            _cachedBbox = BoundingBox.Empty;
+            _effectiveVisibleGridIndex = VisibleGridIndex;
         }
 
         protected override void SolveInstance(IGH_DataAccess DA)
@@ -657,8 +697,9 @@ namespace Buraqueira_Tools
                 }
             }
 
-            double zNormMin = (gridMinVal < double.MaxValue) ? gridMinVal : dataMin;
-            double zNormMax = (gridMaxVal > double.MinValue) ? gridMaxVal : dataMax;
+            bool hasManualDomain = userLim.HasValue && userLim.Value.Length > 1e-6;
+            double zNormMin = hasManualDomain ? userLim.Value.Min : ((gridMinVal < double.MaxValue) ? gridMinVal : dataMin);
+            double zNormMax = hasManualDomain ? userLim.Value.Max : ((gridMaxVal > double.MinValue) ? gridMaxVal : dataMax);
             double zNormRange = zNormMax - zNormMin;
 
             var gridPts3D = new Point3d[nx, ny];
@@ -773,7 +814,47 @@ namespace Buraqueira_Tools
             mesh.Compact();
 
             _cachedMesh = mesh;
-            _cachedBbox = mesh.Faces.Count > 0 ? mesh.GetBoundingBox(true) : bbox;
+            _cachedMeshes.Add(mesh);
+            _cachedPointSets.Add(validPts != null ? new List<Point3d>(validPts) : new List<Point3d>());
+            if (validPts != null && validPts.Count > 0)
+            {
+                _allCachedSamplePts.AddRange(validPts);
+
+                // Registra posição exata do mínimo e do máximo deste grid (elevação compatível com a malha)
+                int minIdx = 0, maxIdx = 0;
+                double loV = validVals[0], hiV = validVals[0];
+                double sumZ = 0.0;
+                for (int vi = 0; vi < validVals.Count; vi++)
+                {
+                    double v = validVals[vi];
+                    if (v < loV) { loV = v; minIdx = vi; }
+                    if (v > hiV) { hiV = v; maxIdx = vi; }
+                    sumZ += validPts[vi].Z;
+                }
+                double meanZ = sumZ / validPts.Count;
+                Point3d pMin = validPts[minIdx];
+                Point3d pMax = validPts[maxIdx];
+                double zMinMarker = (Has3DSlope ? pMin.Z : baseZ) + 0.03;
+                double zMaxMarker = (Has3DSlope ? pMax.Z : baseZ) + 0.03;
+                if (isZNormalized || Math.Abs(zScale) > 1e-9)
+                {
+                    double tLo = zNormRange > 1e-9 ? Math.Max(0.0, Math.Min(1.0, (loV - zNormMin) / zNormRange)) : 0.0;
+                    double tHi = zNormRange > 1e-9 ? Math.Max(0.0, Math.Min(1.0, (hiV - zNormMin) / zNormRange)) : 1.0;
+                    zMinMarker += isZNormalized ? (zBase + tLo * zSpan) : ((loV - zNormMin) * zScale);
+                    zMaxMarker += isZNormalized ? (zBase + tHi * zSpan) : ((hiV - zNormMin) * zScale);
+                }
+                _cachedExtremes.Add(new HeatmapExtremeMarker
+                {
+                    MinPt = new Point3d(pMin.X, pMin.Y, zMinMarker),
+                    MinVal = loV,
+                    MaxPt = new Point3d(pMax.X, pMax.Y, zMaxMarker),
+                    MaxVal = hiV,
+                    MeanZ = meanZ,
+                    Unit = UnitText ?? ""
+                });
+            }
+            BoundingBox branchBox = mesh.Faces.Count > 0 ? mesh.GetBoundingBox(true) : bbox;
+            if (branchBox.IsValid) _cachedBbox.Union(branchBox);
 
             // Escala lateral de valores: só CONSOME a transformação valor → altura já aplicada acima
             // (altura = base + zBase + t·zSpan, ou base + (v − mínimo)·zScale); não altera malha, cores nem interpolação.
@@ -781,20 +862,30 @@ namespace Buraqueira_Tools
             int scaleDivisions = 5;
             if (Params.Input.Count > 16) DA.GetData(16, ref showValueScale);
             if (Params.Input.Count > 17) DA.GetData(17, ref scaleDivisions);
+            if (Params.Input.Count > 20 && Params.Input[20].SourceCount > 0)
+            {
+                int inGridIdx = -1;
+                if (DA.GetData(20, ref inGridIdx))
+                    _effectiveVisibleGridIndex = inGridIdx;
+            }
+            else
+            {
+                _effectiveVisibleGridIndex = VisibleGridIndex;
+            }
             if (showValueScale)
             {
                 double offsetA = isZNormalized ? zBase : 0.0;
                 double offsetB = isZNormalized ? (zNormRange > 1e-9 ? zSpan / zNormRange : 0.0) : zScale;
-                bool manualDomain = userLim.HasValue && userLim.Value.Length > 1e-6;
-                double scaleLo = manualDomain ? userLim.Value.Min : zNormMin;
-                double scaleHi = manualDomain ? userLim.Value.Max : zNormMax;
+                double scaleLo = hasManualDomain ? userLim.Value.Min : zNormMin;
+                double scaleHi = hasManualDomain ? userLim.Value.Max : zNormMax;
 
-                double sx0 = _cachedBbox.IsValid ? _cachedBbox.Min.X : bbox.Min.X;
-                double sx1 = _cachedBbox.IsValid ? _cachedBbox.Max.X : bbox.Max.X;
-                double sy0 = _cachedBbox.IsValid ? _cachedBbox.Min.Y : bbox.Min.Y;
-                double sy1 = _cachedBbox.IsValid ? _cachedBbox.Max.Y : bbox.Max.Y;
+                double sx0 = branchBox.IsValid ? branchBox.Min.X : bbox.Min.X;
+                double sx1 = branchBox.IsValid ? branchBox.Max.X : bbox.Max.X;
+                double sy0 = branchBox.IsValid ? branchBox.Min.Y : bbox.Min.Y;
+                double sy1 = branchBox.IsValid ? branchBox.Max.Y : bbox.Max.Y;
                 _zScale = ZScaleBuilder.Build(scaleLo, scaleHi, scaleDivisions, UnitText,
                     zNormMin, offsetA, offsetB, firstValidZ, sx0, sx1, sy0, sy1);
+                _cachedZScales.Add(_zScale);
                 if (_zScale == null)
                 {
                     _zScaleNote = "Escala de valores oculta: não há deformação em Z (ZScale = 0 ou sem variação).";
@@ -804,6 +895,10 @@ namespace Buraqueira_Tools
                     _zScale.Title = GetFullTitle();
                     _cachedBbox.Union(_zScale.Bounds);
                 }
+            }
+            else
+            {
+                _cachedZScales.Add(null);
             }
 
             // Calcular estatísticas de conformidade com o Alvo apenas sobre a área VÁLIDA mapeada
@@ -1457,6 +1552,66 @@ namespace Buraqueira_Tools
 
             Menu_AppendSeparator(menu);
 
+            Menu_AppendItem(menu, "Exibir Pontos de Medição no Viewport", (sender, e) =>
+            {
+                RecordUndoEvent("Toggle Viewport Points");
+                ShowViewportPoints = !ShowViewportPoints;
+                Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw();
+            }, true, ShowViewportPoints);
+
+            var miPtSize = Menu_AppendItem(menu, "Tamanho dos Pontos no Viewport");
+            Menu_AppendItem(miPtSize.DropDown, "Automático (reduz em grades densas)", (s, e) => { ViewportPointSize = 0f; ShowViewportPoints = true; Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); }, true, ShowViewportPoints && ViewportPointSize <= 0.01f);
+            Menu_AppendItem(miPtSize.DropDown, "Micro (1.5 px)", (s, e) => { ViewportPointSize = 1.5f; ShowViewportPoints = true; Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); }, true, ShowViewportPoints && Math.Abs(ViewportPointSize - 1.5f) < 0.1f);
+            Menu_AppendItem(miPtSize.DropDown, "Pequeno (2.5 px)", (s, e) => { ViewportPointSize = 2.5f; ShowViewportPoints = true; Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); }, true, ShowViewportPoints && Math.Abs(ViewportPointSize - 2.5f) < 0.1f);
+            Menu_AppendItem(miPtSize.DropDown, "Médio (4 px)", (s, e) => { ViewportPointSize = 4f; ShowViewportPoints = true; Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); }, true, ShowViewportPoints && Math.Abs(ViewportPointSize - 4f) < 0.1f);
+            Menu_AppendItem(miPtSize.DropDown, "Grande (6 px com anel)", (s, e) => { ViewportPointSize = 6f; ShowViewportPoints = true; Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); }, true, ShowViewportPoints && Math.Abs(ViewportPointSize - 6f) < 0.1f);
+            Menu_AppendItem(miPtSize.DropDown, "Ocultar Pontos", (s, e) => { ShowViewportPoints = false; Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw(); }, true, !ShowViewportPoints);
+
+            Menu_AppendItem(menu, "Exibir Grade da Malha no Viewport", (sender, e) =>
+            {
+                RecordUndoEvent("Toggle Viewport Mesh Wires");
+                ShowViewportMeshWires = !ShowViewportMeshWires;
+                Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw();
+            }, true, ShowViewportMeshWires);
+
+            Menu_AppendItem(menu, "📍 Exibir Pontos de Mínimo e Máximo no Viewport", (sender, e) =>
+            {
+                RecordUndoEvent("Toggle Min/Max Markers");
+                ShowMinMaxMarkers = !ShowMinMaxMarkers;
+                Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw();
+            }, true, ShowMinMaxMarkers);
+
+            Menu_AppendItem(menu, "🔓 Ignorar Clipping Plane do Rhino (não cortar heatmap)", (sender, e) =>
+            {
+                RecordUndoEvent("Toggle Ignore Clipping Planes");
+                IgnoreClippingPlanes = !IgnoreClippingPlanes;
+                Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw();
+            }, true, IgnoreClippingPlanes);
+
+            var miGridFilter = Menu_AppendItem(menu, "🎛️ Grid Visível no Viewport");
+            Menu_AppendItem(miGridFilter.DropDown, "Todos os Grids (-1)", (s, e) =>
+            {
+                RecordUndoEvent("Visible Grid All");
+                VisibleGridIndex = -1;
+                _effectiveVisibleGridIndex = -1;
+                Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw();
+            }, true, VisibleGridIndex < 0);
+            int gridCount = Math.Max(2, _cachedMeshes.Count);
+            for (int gi = 0; gi < gridCount; gi++)
+            {
+                int localIdx = gi;
+                string zLabel = (gi < _cachedExtremes.Count) ? $" (Z ≈ {_cachedExtremes[gi].MeanZ:F2} m)" : "";
+                Menu_AppendItem(miGridFilter.DropDown, $"Somente Grid #{gi}{zLabel}", (s, e) =>
+                {
+                    RecordUndoEvent("Visible Grid Index");
+                    VisibleGridIndex = localIdx;
+                    _effectiveVisibleGridIndex = localIdx;
+                    Rhino.RhinoDoc.ActiveDoc?.Views?.Redraw();
+                }, true, VisibleGridIndex == localIdx);
+            }
+
+            Menu_AppendSeparator(menu);
+
             var miShapeGroup = Menu_AppendItem(menu, "Forma do Grid / Recorte Irregular");
             Menu_AppendItem(miShapeGroup.DropDown, "Automático (Contorno ou Forma dos Pontos)", (s, e) =>
             {
@@ -1535,6 +1690,12 @@ namespace Buraqueira_Tools
             writer.SetBoolean("UseTargetMaskMode", UseTargetMaskMode);
             writer.SetBoolean("ShowScaleLines", ShowScaleLines);
             writer.SetBoolean("ShowScaleTitle", ShowScaleTitle);
+            writer.SetBoolean("ShowViewportPoints", ShowViewportPoints);
+            writer.SetDouble("ViewportPointSize", ViewportPointSize);
+            writer.SetBoolean("ShowViewportMeshWires", ShowViewportMeshWires);
+            writer.SetBoolean("ShowMinMaxMarkers", ShowMinMaxMarkers);
+            writer.SetBoolean("IgnoreClippingPlanes", IgnoreClippingPlanes);
+            writer.SetInt32("VisibleGridIndex", VisibleGridIndex);
             writer.SetInt32("DisplayMode", (int)DisplayMode);
             writer.SetInt32("ShapeMode", (int)ShapeMode);
             writer.SetInt32("AlignMode", (int)AlignMode);
@@ -1555,6 +1716,18 @@ namespace Buraqueira_Tools
                 ShowScaleLines = reader.GetBoolean("ShowScaleLines");
             if (reader.ItemExists("ShowScaleTitle"))
                 ShowScaleTitle = reader.GetBoolean("ShowScaleTitle");
+            if (reader.ItemExists("ShowViewportPoints"))
+                ShowViewportPoints = reader.GetBoolean("ShowViewportPoints");
+            if (reader.ItemExists("ViewportPointSize"))
+                ViewportPointSize = (float)reader.GetDouble("ViewportPointSize");
+            if (reader.ItemExists("ShowViewportMeshWires"))
+                ShowViewportMeshWires = reader.GetBoolean("ShowViewportMeshWires");
+            if (reader.ItemExists("ShowMinMaxMarkers"))
+                ShowMinMaxMarkers = reader.GetBoolean("ShowMinMaxMarkers");
+            if (reader.ItemExists("IgnoreClippingPlanes"))
+                IgnoreClippingPlanes = reader.GetBoolean("IgnoreClippingPlanes");
+            if (reader.ItemExists("VisibleGridIndex"))
+                VisibleGridIndex = reader.GetInt32("VisibleGridIndex");
             if (reader.ItemExists("DisplayMode"))
                 DisplayMode = (HeatmapDisplayMode)reader.GetInt32("DisplayMode");
             if (reader.ItemExists("ShapeMode"))
@@ -2509,37 +2682,283 @@ namespace Buraqueira_Tools
 
         #region Rhino Viewport Custom Display (IGH_PreviewObject)
 
-        public override BoundingBox ClippingBox => _cachedMesh != null ? _cachedBbox : base.ClippingBox;
+        public override BoundingBox ClippingBox => _cachedMeshes.Count > 0 ? _cachedBbox : base.ClippingBox;
+
+        private bool IsGridVisible(int index)
+        {
+            int filter = _effectiveVisibleGridIndex;
+            if (filter < 0 || _cachedMeshes.Count <= 1) return true;
+            int safe = ((filter % _cachedMeshes.Count) + _cachedMeshes.Count) % _cachedMeshes.Count;
+            return index == safe;
+        }
 
         public override void DrawViewportMeshes(IGH_PreviewArgs args)
         {
-            if (!_previewInViewport || _cachedMesh == null || !this.Locked && this.Hidden) return;
-            args.Display.DrawMeshFalseColors(_cachedMesh);
+            if (!_previewInViewport || _cachedMeshes.Count == 0 || (!this.Locked && this.Hidden)) return;
+            // Quando IgnoreClippingPlanes está ativo, desenhamos no passe de wires (DrawPolygon com EnableClippingPlanes(false)),
+            // pois o shader de DrawMeshFalseColors no Rhino 8 reativa os Clipping Planes internamente.
+            if (IgnoreClippingPlanes) return;
+
+            for (int i = 0; i < _cachedMeshes.Count; i++)
+            {
+                if (!IsGridVisible(i)) continue;
+                Mesh m = _cachedMeshes[i];
+                if (m != null) args.Display.DrawMeshFalseColors(m);
+            }
+        }
+
+        private static void DrawMeshUnclippedPolygons(DisplayPipeline display, Mesh m)
+        {
+            if (m == null || m.Faces.Count == 0) return;
+            bool hasColors = m.VertexColors != null && m.VertexColors.Count == m.Vertices.Count;
+            var quadPts = new Point3d[4];
+            var triPts = new Point3d[3];
+
+            for (int fi = 0; fi < m.Faces.Count; fi++)
+            {
+                MeshFace f = m.Faces[fi];
+                if (f.IsQuad)
+                {
+                    quadPts[0] = m.Vertices[f.A];
+                    quadPts[1] = m.Vertices[f.B];
+                    quadPts[2] = m.Vertices[f.C];
+                    quadPts[3] = m.Vertices[f.D];
+                    Color col = Color.Gray;
+                    if (hasColors)
+                    {
+                        Color ca = m.VertexColors[f.A], cb = m.VertexColors[f.B], cc = m.VertexColors[f.C], cd = m.VertexColors[f.D];
+                        col = Color.FromArgb(
+                            (ca.R + cb.R + cc.R + cd.R) >> 2,
+                            (ca.G + cb.G + cc.G + cd.G) >> 2,
+                            (ca.B + cb.B + cc.B + cd.B) >> 2);
+                    }
+                    display.DrawPolygon(quadPts, col, true);
+                }
+                else
+                {
+                    triPts[0] = m.Vertices[f.A];
+                    triPts[1] = m.Vertices[f.B];
+                    triPts[2] = m.Vertices[f.C];
+                    Color col = Color.Gray;
+                    if (hasColors)
+                    {
+                        Color ca = m.VertexColors[f.A], cb = m.VertexColors[f.B], cc = m.VertexColors[f.C];
+                        col = Color.FromArgb(
+                            (ca.R + cb.R + cc.R) / 3,
+                            (ca.G + cb.G + cc.G) / 3,
+                            (ca.B + cb.B + cc.B) / 3);
+                    }
+                    display.DrawPolygon(triPts, col, true);
+                }
+            }
         }
 
         public override void DrawViewportWires(IGH_PreviewArgs args)
         {
-            if (!_previewInViewport || _cachedMesh == null || !this.Locked && this.Hidden) return;
-
-            args.Display.DrawMeshWires(_cachedMesh, Color.FromArgb(40, 30, 40, 50), 1);
-
-            if (_cachedSamplePts != null && _cachedSamplePts.Count > 0)
+            if (!_previewInViewport || _cachedMeshes.Count == 0 || (!this.Locked && this.Hidden)) return;
+            if (IgnoreClippingPlanes) args.Display.EnableClippingPlanes(false);
+            try
             {
-                foreach (var pt in _cachedSamplePts)
+                if (IgnoreClippingPlanes)
                 {
-                    args.Display.DrawPoint(pt, PointStyle.RoundSimple, 4f, Color.FromArgb(240, 255, 255, 255));
-                    args.Display.DrawPoint(pt, PointStyle.RoundControlPoint, 6f, Color.FromArgb(230, 41, 128, 185));
+                    for (int i = 0; i < _cachedMeshes.Count; i++)
+                    {
+                        if (!IsGridVisible(i)) continue;
+                        DrawMeshUnclippedPolygons(args.Display, _cachedMeshes[i]);
+                    }
                 }
+
+                if (ShowViewportMeshWires)
+                {
+                    for (int i = 0; i < _cachedMeshes.Count; i++)
+                    {
+                        if (!IsGridVisible(i)) continue;
+                        Mesh m = _cachedMeshes[i];
+                        if (m != null) args.Display.DrawMeshWires(m, Color.FromArgb(40, 30, 40, 50), 1);
+                    }
+                }
+
+                if (ShowViewportPoints)
+                {
+                    var ptsToDraw = new List<Point3d>();
+                    if (_cachedPointSets.Count > 0)
+                    {
+                        for (int i = 0; i < _cachedPointSets.Count; i++)
+                            if (IsGridVisible(i) && _cachedPointSets[i] != null)
+                                ptsToDraw.AddRange(_cachedPointSets[i]);
+                    }
+                    else if (_cachedSamplePts != null)
+                    {
+                        ptsToDraw.AddRange(_cachedSamplePts);
+                    }
+
+                    if (ptsToDraw.Count > 0)
+                    {
+                        int n = ptsToDraw.Count;
+                        float size = ViewportPointSize > 0.01f
+                            ? ViewportPointSize
+                            : (n > 200 ? 1.8f : (n > 50 ? 2.5f : 6f));
+
+                        if (size >= 5.0f)
+                        {
+                            float inner = Math.Max(2f, size - 2f);
+                            foreach (var pt in ptsToDraw)
+                            {
+                                args.Display.DrawPoint(pt, PointStyle.RoundSimple, inner, Color.FromArgb(240, 255, 255, 255));
+                                args.Display.DrawPoint(pt, PointStyle.RoundControlPoint, size, Color.FromArgb(230, 41, 128, 185));
+                            }
+                        }
+                        else
+                        {
+                            Color dotColor = Color.FromArgb(165, 30, 41, 59);
+                            foreach (var pt in ptsToDraw)
+                            {
+                                args.Display.DrawPoint(pt, PointStyle.RoundSimple, size, dotColor);
+                            }
+                        }
+                    }
+                }
+
+                DrawMinMaxMarkers(args);
+                DrawValueScale(args);
+            }
+            finally
+            {
+                if (IgnoreClippingPlanes) args.Display.EnableClippingPlanes(true);
+            }
+        }
+
+        private static string FormatExtremeValue(double val, string unit)
+        {
+            string num;
+            double abs = Math.Abs(val);
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            if (abs >= 100.0) num = val.ToString("F0", inv);
+            else if (abs >= 10.0) num = val.ToString("F1", inv);
+            else num = val.ToString("F2", inv);
+            return string.IsNullOrWhiteSpace(unit) ? num : $"{num} {unit.Trim()}";
+        }
+
+        private static List<Plane> ResolveActiveClippingPlanes(Rhino.Display.RhinoViewport vp)
+        {
+            var result = new List<Plane>();
+            var doc = Rhino.RhinoDoc.ActiveDoc;
+            if (doc?.Objects == null || vp == null) return result;
+
+            try
+            {
+                bool CollectFrom(Rhino.Display.RhinoViewport candidate)
+                {
+                    if (candidate == null) return false;
+                    var clips = doc.Objects.FindClippingPlanesForViewport(candidate);
+                    if (clips == null || clips.Length == 0) return false;
+                    for (int i = 0; i < clips.Length; i++)
+                    {
+                        var cpo = clips[i];
+                        if (cpo == null || cpo.IsDeleted) continue;
+                        var geom = cpo.ClippingPlaneGeometry;
+                        if (geom != null && geom.Plane.IsValid)
+                            result.Add(geom.Plane);
+                    }
+                    return result.Count > 0;
+                }
+
+                if (CollectFrom(vp)) return result;
+                if (!string.IsNullOrWhiteSpace(vp.Name))
+                {
+                    var named = doc.Views?.Find(vp.Name, false);
+                    if (named != null && CollectFrom(named.ActiveViewport)) return result;
+                }
+                if (doc.Views?.ActiveView != null)
+                    CollectFrom(doc.Views.ActiveView.ActiveViewport);
+            }
+            catch { }
+            return result;
+        }
+
+        private static bool IsClippedByPlanes(Point3d pt, List<Plane> clips)
+        {
+            if (clips == null || clips.Count == 0) return false;
+            for (int i = 0; i < clips.Count; i++)
+            {
+                Plane pl = clips[i];
+                Vector3d v = pt - pl.Origin;
+                if (Vector3d.Multiply(v, pl.ZAxis) < -0.02)
+                    return true;
+            }
+            return false;
+        }
+
+        private void DrawMinMaxMarkers(IGH_PreviewArgs args)
+        {
+            if (!ShowMinMaxMarkers || _cachedExtremes.Count == 0 || args?.Viewport == null) return;
+
+            List<Plane> clips = IgnoreClippingPlanes ? new List<Plane>() : ResolveActiveClippingPlanes(args.Viewport);
+
+            // 1) Filtra apenas os grids selecionados pelo VisibleGridIndex e NÃO recortados pelo Clipping Plane ativo
+            var visible = new List<HeatmapExtremeMarker>();
+            for (int i = 0; i < _cachedExtremes.Count; i++)
+            {
+                if (!IsGridVisible(i)) continue;
+                var ex = _cachedExtremes[i];
+                bool minClipped = IsClippedByPlanes(ex.MinPt, clips);
+                bool maxClipped = IsClippedByPlanes(ex.MaxPt, clips);
+                if (minClipped && maxClipped) continue;
+                visible.Add(ex);
+            }
+            if (visible.Count == 0) return;
+
+            // 2) Evita que marcadores do Térreo vazem através da laje quando estamos olhando de cima para o 1º Pavimento:
+            //    em vistas superiores (CameraDirection.Z < -0.3) com pavimentos empilhados (ΔZ > 1.0 m), exibe apenas o pavimento visível mais alto.
+            Vector3d camDir = args.Viewport.CameraDirection;
+            if (visible.Count > 1 && camDir.Unitize() && camDir.Z < -0.3)
+            {
+                double maxVisibleZ = double.MinValue;
+                for (int i = 0; i < visible.Count; i++)
+                    if (visible[i].MeanZ > maxVisibleZ) maxVisibleZ = visible[i].MeanZ;
+
+                visible.RemoveAll(ex => ex.MeanZ < maxVisibleZ - 1.0);
             }
 
-            DrawValueScale(args);
+            Color maxBg = Color.FromArgb(220, 38, 38);   // Vermelho editorial (Máximo)
+            Color minBg = Color.FromArgb(37, 99, 235);   // Azul editorial (Mínimo)
+
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var ex = visible[i];
+                if (!IsClippedByPlanes(ex.MaxPt, clips))
+                {
+                    args.Display.DrawPoint(ex.MaxPt, PointStyle.RoundControlPoint, 8f, maxBg);
+                    string lblMax = $"MAX: {FormatExtremeValue(ex.MaxVal, ex.Unit)}";
+                    args.Display.DrawDot(ex.MaxPt, lblMax, maxBg, Color.White);
+                }
+                if (!IsClippedByPlanes(ex.MinPt, clips))
+                {
+                    args.Display.DrawPoint(ex.MinPt, PointStyle.RoundControlPoint, 8f, minBg);
+                    string lblMin = $"MIN: {FormatExtremeValue(ex.MinVal, ex.Unit)}";
+                    args.Display.DrawDot(ex.MinPt, lblMin, minBg, Color.White);
+                }
+            }
         }
 
         // Escala lateral: só linhas e texto 2D do pipeline de preview (nada de Brep/objetos de documento).
         // Texto em tamanho de tela constante (mesma convenção do Chart3DColumn), legível em qualquer zoom.
         private void DrawValueScale(IGH_PreviewArgs args)
         {
-            var s = _zScale;
+            if (_cachedZScales.Count > 0)
+            {
+                for (int i = 0; i < _cachedZScales.Count; i++)
+                {
+                    if (!IsGridVisible(i)) continue;
+                    DrawSingleValueScale(args, _cachedZScales[i]);
+                }
+                return;
+            }
+            DrawSingleValueScale(args, _zScale);
+        }
+
+        private void DrawSingleValueScale(IGH_PreviewArgs args, ZScaleDefinition s)
+        {
             if (s == null || s.Ticks.Count == 0) return;
 
             Color ink = ScaleInkColor();

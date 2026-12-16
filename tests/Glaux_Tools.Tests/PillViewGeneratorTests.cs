@@ -125,5 +125,35 @@ namespace Glaux_Tools.Tests
             Assert.InRange(Math.Abs(uF.X), 0.0, 1e-12);
             Assert.InRange(Math.Abs(uF.Y - 1.0), 0.0, 1e-12);
         }
+
+        [Fact]
+        public void TryParseCutPlane_SupportsPlanLateralAngledSliceAndNone()
+        {
+            var bbox = new BoundingBox(new Point3d(0, 0, 0), new Point3d(20, 10, 9));
+            var front = new Vector3d(0, 1, 0);
+
+            Assert.False(PillViewCameraMath.TryParseCutPlane("none", bbox, front, new Vector3d(0, 0, -1), out _));
+            Assert.False(PillViewCameraMath.TryParseCutPlane("-", bbox, front, new Vector3d(0, 0, -1), out _));
+
+            // Planta por altura Z (número ou "Z=1.5"): normal -Z mantém Z <= 1.5
+            Assert.True(PillViewCameraMath.TryParseCutPlane(1.5, bbox, front, new Vector3d(0, 0, -1), out Plane plZ));
+            Assert.InRange(plZ.Origin.Z, 1.499, 1.501);
+            Assert.True(plZ.ZAxis.Z < -0.99);
+
+            // Corte lateral X=5 olhando para +X: normal +X mantém X >= 5
+            Assert.True(PillViewCameraMath.TryParseCutPlane("X=5.0", bbox, front, new Vector3d(1, 0, 0), out Plane plX));
+            Assert.InRange(plX.Origin.X, 4.999, 5.001);
+            Assert.True(plX.ZAxis.X > 0.99);
+
+            // Corte perpendicular à câmera no meio ("Slice=0.5") para câmera lateral (-1, 0, 0)
+            Assert.True(PillViewCameraMath.TryParseCutPlane("Slice=0.5", bbox, front, new Vector3d(-1, 0, 0), out Plane plSlice));
+            Assert.InRange(plSlice.Origin.X, 9.99, 10.01);
+            Assert.True(plSlice.ZAxis.X < -0.99);
+
+            // Corte vertical inclinado ("Angle=45")
+            Assert.True(PillViewCameraMath.TryParseCutPlane("Angle=45", bbox, front, new Vector3d(1, -1, 0), out Plane plAng));
+            Assert.InRange(Math.Abs(plAng.ZAxis.Z), 0.0, 1e-6);
+            Assert.True(Dot(plAng.ZAxis, Norm(new Vector3d(1, -1, 0))) > 0.99);
+        }
     }
 }
