@@ -697,9 +697,10 @@ namespace Buraqueira_Tools
                 }
             }
 
-            bool hasManualDomain = userLim.HasValue && userLim.Value.Length > 1e-6;
-            double zNormMin = hasManualDomain ? userLim.Value.Min : ((gridMinVal < double.MaxValue) ? gridMinVal : dataMin);
-            double zNormMax = hasManualDomain ? userLim.Value.Max : ((gridMaxVal > double.MinValue) ? gridMaxVal : dataMax);
+            // A elevação Z normalizada usa sempre o domínio REAL dos dados do grid (evita achatar picos acima de Value Limits);
+            // Value Limits controla apenas o gradiente de cores.
+            double zNormMin = (gridMinVal < double.MaxValue) ? gridMinVal : dataMin;
+            double zNormMax = (gridMaxVal > double.MinValue) ? gridMaxVal : dataMax;
             double zNormRange = zNormMax - zNormMin;
 
             var gridPts3D = new Point3d[nx, ny];
@@ -876,8 +877,8 @@ namespace Buraqueira_Tools
             {
                 double offsetA = isZNormalized ? zBase : 0.0;
                 double offsetB = isZNormalized ? (zNormRange > 1e-9 ? zSpan / zNormRange : 0.0) : zScale;
-                double scaleLo = hasManualDomain ? userLim.Value.Min : zNormMin;
-                double scaleHi = hasManualDomain ? userLim.Value.Max : zNormMax;
+                double scaleLo = zNormMin;
+                double scaleHi = zNormMax;
 
                 double sx0 = branchBox.IsValid ? branchBox.Min.X : bbox.Min.X;
                 double sx1 = branchBox.IsValid ? branchBox.Max.X : bbox.Max.X;
