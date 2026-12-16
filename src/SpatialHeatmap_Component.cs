@@ -880,12 +880,8 @@ namespace Buraqueira_Tools
                 double scaleLo = zNormMin;
                 double scaleHi = zNormMax;
 
-                double sx0 = branchBox.IsValid ? branchBox.Min.X : bbox.Min.X;
-                double sx1 = branchBox.IsValid ? branchBox.Max.X : bbox.Max.X;
-                double sy0 = branchBox.IsValid ? branchBox.Min.Y : bbox.Min.Y;
-                double sy1 = branchBox.IsValid ? branchBox.Max.Y : bbox.Max.Y;
-                _zScale = ZScaleBuilder.Build(scaleLo, scaleHi, scaleDivisions, UnitText,
-                    zNormMin, offsetA, offsetB, firstValidZ, sx0, sx1, sy0, sy1);
+                _zScale = ZScaleBuilder.BuildAligned(scaleLo, scaleHi, scaleDivisions, UnitText,
+                    zNormMin, offsetA, offsetB, firstValidZ, gridFrame, minU, maxU, minV, maxV);
                 _cachedZScales.Add(_zScale);
                 if (_zScale == null)
                 {
@@ -2972,9 +2968,10 @@ namespace Buraqueira_Tools
             for (int i = 0; i < s.Ticks.Count; i++)
             {
                 Point3d p = s.AxisPoint(s.Ticks[i]);
-                args.Display.DrawLine(p, new Point3d(p.X + s.TickLength, p.Y, p.Z), ink, 2);
+                Point3d pTick = s.TickEndPoint(s.Ticks[i]);
+                args.Display.DrawLine(p, pTick, ink, 2);
                 if (ShowScaleLines)
-                    args.Display.DrawLine(new Point3d(p.X + s.TickLength, p.Y, p.Z), new Point3d(s.LineEndX, p.Y, p.Z), faint, 1);
+                    args.Display.DrawLine(pTick, s.LineEndPoint(s.Ticks[i]), faint, 1);
 
                 // rótulo à esquerda do eixo, deslocado em pixels (independe do zoom)
                 var screen = args.Viewport.WorldToClient(p);

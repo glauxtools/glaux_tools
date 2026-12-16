@@ -23,8 +23,10 @@ namespace Buraqueira_Tools
         public double OffsetA, OffsetB;        // parâmetros da transformação valor → altura
         public double BaseZ;                   // cota da superfície-base no canto de referência da grade
         public double AxisX, AxisY;            // posição (plano XY) do eixo da escala
+        public double DirX = 1.0, DirY = 0.0;  // direção unitária (plano XY) alinhada ao eixo U do grid
         public double TickLength;              // comprimento dos traços (unidades do modelo)
-        public double LineEndX;                // fim (em X) das linhas de referência horizontais
+        public double LineEndX;                // fim (em X) das linhas de referência horizontais (compatibilidade World XY)
+        public double LineSpan;                // comprimento total das linhas de referência ao longo de (DirX, DirY)
         public int Decimals;
         public bool IsDegenerate;              // Min == Max: um único traço
         public List<double> Ticks = new List<double>();
@@ -34,6 +36,12 @@ namespace Buraqueira_Tools
 
         public double HeightOf(double value) => BaseZ + OffsetA + OffsetB * (value - ValueRef);
         public Point3d AxisPoint(double value) => new Point3d(AxisX, AxisY, HeightOf(value));
+        public Point3d TickEndPoint(double value) => new Point3d(AxisX + DirX * TickLength, AxisY + DirY * TickLength, HeightOf(value));
+        public Point3d LineEndPoint(double value)
+        {
+            double span = LineSpan > 1e-9 ? LineSpan : (LineEndX - AxisX);
+            return new Point3d(AxisX + DirX * span, AxisY + DirY * span, HeightOf(value));
+        }
     }
 
     public static class ZScaleBuilder
@@ -59,8 +67,11 @@ namespace Buraqueira_Tools
                 OffsetA = offsetA, OffsetB = offsetB, BaseZ = baseZ,
                 AxisX = gridMinX - 0.06 * span,      // ao lado da grade (borda mínima em X), nunca atravessando-a
                 AxisY = gridMinY,
+                DirX = 1.0,
+                DirY = 0.0,
                 TickLength = 0.015 * span,
-                LineEndX = gridMaxX
+                LineEndX = gridMaxX,
+                LineSpan = (gridMaxX - gridMinX) + 0.06 * span
             };
 
             double step;
@@ -85,6 +96,45 @@ namespace Buraqueira_Tools
             bb.Union(new Point3d(def.AxisX, def.AxisY, Math.Max(zLo, zHi)));
             bb.Union(new Point3d(def.LineEndX, def.AxisY, Math.Max(zLo, zHi)));
             bb.Union(new Point3d(def.AxisX - 0.10 * span, def.AxisY, Math.Max(zLo, zHi) + 0.03 * span));
+            def.Bounds = bb;
+            return def;
+        }
+
+        /// <summary>
+        /// Monta a escala alinhada ao referencial rotacionado (U, V) do grid do heatmap,
+        /// mantendo eixo, traços e linhas de referência 100% paralelos às paredes/eixo do grid.
+        /// </summary>
+        public static ZScaleDefinition BuildAligned(
+            double valueMin, double valueMax, int divisions, string unit,
+            double valueRef, double offsetA, double offsetB, double baseZ,
+            HeatmapGridFrame2D frame, double minU, double maxU, double minV, double maxV)
+        {
+            var def = Build(valueMin, valueMax, divisions, unit, valueRef, offsetA, offsetB, baseZ, minU, maxU, minV, maxV);
+            if (def == null) return null;
+
+            double span = Math.Max(maxU - minU, maxV - minV);
+            if (span < 1e-9) span = 1.0;
+
+            double uStart = minU - 0.06 * span;
+            HeatmapPt2 axisWorld = frame.ToWorld(uStart, minV);
+            HeatmapPt2 endWorld = frame.ToWorld(maxU, minV);
+            HeatmapPt2 padLeft = frame.ToWorld(uStart - 0.10 * span, minV);
+
+            def.AxisX = axisWorld.X;
+            def.AxisY = axisWorld.Y;
+            def.DirX = frame.Cos;
+            def.DirY = frame.Sin;
+            def.TickLength = 0.015 * span;
+            def.LineSpan = (maxU - uStart);
+            def.LineEndX = endWorld.X;
+
+            var bb = BoundingBox.Empty;
+            double zLo = def.HeightOf(def.ValueMin), zHi = def.HeightOf(def.ValueMax);
+            double zMin = Math.Min(zLo, zHi), zMax = Math.Max(zLo, zHi);
+            bb.Union(new Point3d(axisWorld.X, axisWorld.Y, zMin));
+            bb.Union(new Point3d(axisWorld.X, axisWorld.Y, zMax));
+            bb.Union(new Point3d(endWorld.X, endWorld.Y, zMax));
+            bb.Union(new Point3d(padLeft.X, padLeft.Y, zMax + 0.03 * span));
             def.Bounds = bb;
             return def;
         }
